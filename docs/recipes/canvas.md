@@ -35,6 +35,8 @@ record({
 
 With image snapshots, a WebGL canvas that reads back fully transparent is reported once as `webgl-blank` in the `rrweb-canvas-status` custom event and keeps its last frame in replay. This also happens when the app really clears the canvas to transparent, so a cleared canvas replays as its last drawn frame.
 
+Image snapshots sample at most `canvasOptions.maxCanvases` canvases (default 5, `Infinity` for no cap). Canvases that can't be read (`tainted`, `webgl-blank`) only get a slot that no readable canvas needs. Each canvas left out is reported once (status `skipped` with reason `limit`, or its unreadable reason), and again after each full snapshot. When a sampled canvas is removed or becomes unreadable, its slot goes to a left-out canvas, which then sends `readable` with its first frame.
+
 Enable replaying Canvas：
 
 ```js
