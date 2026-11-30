@@ -33,6 +33,7 @@ import {
   markCssSplits,
 } from './snapshot-utils';
 import dom from '@rrweb/utils';
+import { canvasFirstFrame } from './canvas-first-frame';
 
 let _id = 1;
 const tagNameRegex = new RegExp('[^a-z0-9-_:]');
@@ -804,9 +805,14 @@ function serializeElementNode(
   }
 
   // canvas image data
-  if (tagName === 'canvas' && recordCanvas) {
+  if (tagName === 'canvas' && recordCanvas && !needBlock) {
     try {
-      if ((n as ICanvas).__context === '2d') {
+      if ((dataURLOptions.maxDimension ?? 0) > 0) {
+        Object.assign(
+          attributes,
+          canvasFirstFrame(n as HTMLCanvasElement, dataURLOptions),
+        );
+      } else if ((n as ICanvas).__context === '2d') {
         // only record this on 2d canvas
         if (!is2DCanvasBlank(n as HTMLCanvasElement)) {
           attributes.rr_dataURL = (n as HTMLCanvasElement).toDataURL(

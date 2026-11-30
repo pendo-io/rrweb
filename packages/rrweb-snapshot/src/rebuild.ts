@@ -446,7 +446,7 @@ function buildNode(
           image.onload = () => {
             const ctx = (node as HTMLCanvasElement).getContext('2d');
             if (ctx) {
-              ctx.drawImage(image, 0, 0, image.width, image.height);
+              ctx.drawImage(image, 0, 0, ctx.canvas.width, ctx.canvas.height);
             }
           };
           image.src = value.toString();
