@@ -79,6 +79,13 @@ const statuses = () =>
   statusCb.mock.calls.map(
     ([p]) => `${p.id} ${p.reason ?? p.status} ${p.context} ${p.width}`,
   );
+const sent = () =>
+  statusCb.mock.calls.map(([p]) => `${p.id} ${p.reason ?? p.status}`);
+const taint = (...tainted: HTMLCanvasElement[]) =>
+  vi.mocked(createImageBitmap).mockImplementation(async (c) => {
+    if (tainted.includes(c as HTMLCanvasElement)) throwing();
+    return bitmap as never;
+  });
 const webgl = (canvas: HTMLCanvasElement, preserveDrawingBuffer: boolean) => {
   const attrs = { preserveDrawingBuffer };
   const gl = { getContextAttributes: () => attrs };
@@ -311,6 +318,143 @@ describe('CanvasManager FPS observer', () => {
     start({ maxCanvases: Infinity });
     await tick(1000);
     expect(encodedIds()).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(statusCb).not.toHaveBeenCalled();
+  });
+
+  it('reports canvases left out by maxCanvases once, and again after a full snapshot', async () => {
+    for (let i = 0; i < 8; i++) addCanvas();
+    start();
+    await tick(1000, 1500, 2000);
+    expect(statusCb.mock.calls[0][0]).toMatchObject({
+      status: 'skipped',
+      reason: 'limit',
+    });
+    expect(sent()).toEqual(['6 limit', '7 limit', '8 limit']);
+    manager.onFullSnapshot();
+    await tick(2500, 3000);
+    expect(encodedIds()).toEqual([1, 2, 3, 4, 5]);
+    expect(sent().slice(3)).toEqual(['6 limit', '7 limit', '8 limit']);
+  });
+
+  it('gives a tainted canvas slot to a canvas left out', async () => {
+    const tainted = addCanvas();
+    for (let i = 0; i < 5; i++) addCanvas();
+    taint(tainted);
+    start();
+    await tick(1000, 1500);
+    reply({ id: 6, width: 100, height: 50, ...FRAME });
+    expect(encodedIds()).toEqual([2, 3, 4, 5, 6]);
+    expect(createImageBitmap).toHaveBeenCalledTimes(6);
+    expect(sent()).toEqual(['6 limit', '1 tainted', '6 readable']);
+    expect(mutationCb.mock.calls[0][0].id).toBe(6);
+  });
+
+  it('gives a blank WebGL canvas slot to a canvas left out', async () => {
+    webgl(addCanvas(), false);
+    addCanvas();
+    start({ maxCanvases: 1 });
+    await tick(1000);
+    reply({ status: 'blank' });
+    await tick(1500);
+    reply({ id: 2, width: 100, height: 50, ...FRAME });
+    await tick(2000);
+    expect(encodedIds()).toEqual([1, 2, 2]);
+    expect(sent()).toEqual(['2 limit', '1 webgl-blank', '2 readable']);
+  });
+
+  it('keeps unreadable canvases out of slots across full snapshots', async () => {
+    const tainted = addCanvas();
+    addCanvas();
+    taint(tainted);
+    start({ maxCanvases: 1 });
+    await tick(1000, 1500);
+    reply({ id: 2, width: 100, height: 50, ...FRAME });
+    for (const t of [2000, 2500]) {
+      manager.onFullSnapshot();
+      await tick(t);
+      reply({ id: 2, status: 'unchanged' });
+    }
+    expect(vi.mocked(createImageBitmap).mock.calls.map(([c]) => c)).toEqual([
+      tainted,
+      ...Array(3).fill(document.body.lastChild),
+    ]);
+    expect(sent()).toEqual([
+      '2 limit',
+      '1 tainted',
+      '2 readable',
+      '1 tainted',
+      '1 tainted',
+    ]);
+  });
+
+  it('gives a removed canvas slot to a canvas left out', async () => {
+    const [first] = Array.from({ length: 3 }, () => addCanvas());
+    start({ maxCanvases: 2 });
+    await tick(1000);
+    first.remove();
+    await tick(1500);
+    reply({ id: 3, width: 100, height: 50, ...FRAME });
+    expect(encodedIds()).toEqual([1, 2, 3]);
+    expect(sent()).toEqual(['3 limit', '3 readable']);
+  });
+
+  it('reports each canvas once when none is readable', async () => {
+    taint(...Array.from({ length: 3 }, () => addCanvas()));
+    start({ maxCanvases: 2 });
+    await tick(1000, 1500, 2000, 2500);
+    expect(createImageBitmap).toHaveBeenCalledTimes(3);
+    expect(sent()).toEqual(['3 limit', '1 tainted', '2 tainted', '3 tainted']);
+  });
+
+  it('forgets the status of a removed tainted canvas', async () => {
+    const tainted = addCanvas();
+    addCanvas();
+    taint(tainted);
+    start();
+    await tick(1000);
+    tainted.remove();
+    await tick(1500);
+    taint();
+    document.body.appendChild(tainted);
+    await tick(2000);
+    expect(createImageBitmap).toHaveBeenCalledWith(tainted);
+    expect(createImageBitmap).toHaveBeenCalledTimes(3);
+    expect(sent()).toEqual(['1 tainted']);
+  });
+
+  it('re-checks a tainted canvas with a spare slot after a full snapshot', async () => {
+    const tainted = addCanvas();
+    addCanvas();
+    taint(tainted);
+    start();
+    await tick(1000);
+    manager.onFullSnapshot();
+    await tick(1500, 2000);
+    expect(createImageBitmap).toHaveBeenCalledTimes(3);
+    expect(sent()).toEqual(['1 tainted', '1 tainted']);
+  });
+
+  it('lets a blank WebGL canvas turn readable after a full snapshot', async () => {
+    webgl(addCanvas(), false);
+    start();
+    await tick(1000);
+    reply({ status: 'blank' });
+    await tick(1500);
+    reply({ width: 100, height: 50, ...FRAME });
+    manager.onFullSnapshot();
+    await tick(2000);
+    reply({ width: 100, height: 50, ...FRAME });
+    expect(sent()).toEqual(['1 webgl-blank', '1 readable']);
+  });
+
+  it('sends no status for left-out canvases once stopped', async () => {
+    for (let i = 0; i < 3; i++) addCanvas();
+    start({ maxCanvases: 1 });
+    await tick(1000);
+    manager.stop();
+    manager.onFullSnapshot();
+    await tick(2000);
+    expect(sent()).toEqual(['2 limit', '3 limit']);
   });
 
   it('keeps sampled canvases in their slot and frees removed ones', async () => {

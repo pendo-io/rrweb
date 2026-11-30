@@ -154,7 +154,8 @@ export class CanvasManager {
     );
     const glTaggerReset = initWebGLContextTagger(win);
     const inFlight: Set<number> = new Set();
-    const statuses: Map<number, string> = new Map();
+    const statuses: Map<number, canvasStatusPayload['reason']> = new Map();
+    let resend: Set<number> = new Set();
     let canvases: Map<number, HTMLCanvasElement> = new Map();
     let observedIds: Set<number> = new Set();
     let encoder: FrameEncoder | undefined;
@@ -164,12 +165,18 @@ export class CanvasManager {
     const report = (id: number, reason?: canvasStatusPayload['reason']) => {
       const status = reason ?? 'readable';
       const canvas = canvases.get(id);
-      if (stopped || !canvas || (statuses.get(id) ?? 'readable') === status)
+      if (
+        stopped ||
+        !canvas ||
+        ((statuses.get(id) ?? 'readable') === status && !resend.has(id))
+      )
         return;
-      statuses.set(id, status);
+      resend.delete(id);
+      reason ? statuses.set(id, reason) : statuses.delete(id);
       statusCb?.({
         id,
-        status: reason ? 'unreadable' : 'readable',
+        status:
+          reason === 'limit' ? 'skipped' : reason ? 'unreadable' : 'readable',
         reason,
         context: ((canvas as ICanvas).__context ||
           'unknown') as canvasStatusPayload['context'],
@@ -177,6 +184,9 @@ export class CanvasManager {
         height: canvas.height,
       });
     };
+
+    const unreadable = (id: number) =>
+      statuses.get(id) === 'tainted' || statuses.get(id) === 'webgl-blank';
 
     const isUnreadableWebGL = (canvas?: HTMLCanvasElement) => {
       const ctxName = (canvas as ICanvas | undefined)?.__context;
@@ -192,7 +202,8 @@ export class CanvasManager {
       if (data.status === 'blank' && isUnreadableWebGL(canvases.get(data.id)))
         return report(data.id, 'webgl-blank');
       if (stopped || data.status !== 'frame') return;
-      if (statuses.get(data.id) !== 'webgl-blank') report(data.id);
+      if (statuses.get(data.id) !== 'webgl-blank' || resend.has(data.id))
+        report(data.id);
 
       const { id, base64, type, width, height } = data;
       this.mutationCb({
@@ -250,7 +261,7 @@ export class CanvasManager {
     }
 
     this.onFullSnapshotCb = () => {
-      statuses.clear();
+      resend = new Set(statuses.keys());
       worker ? worker.postMessage({ kind: 'reset' }) : encoder?.reset();
     };
 
@@ -274,14 +285,22 @@ export class CanvasManager {
         if (id !== -1 && canvas.width && canvas.height)
           canvases.set(id, canvas);
       }
-      const ids = new Set([...observedIds].filter((id) => canvases.has(id)));
-      for (const id of canvases.keys()) {
+      const ids = new Set(
+        [...observedIds].filter((id) => canvases.has(id) && !unreadable(id)),
+      );
+      const byReadable = [...canvases.keys()].sort(
+        (a, b) => +unreadable(a) - +unreadable(b),
+      );
+      for (const id of byReadable) {
         if (ids.size < maxCanvases) ids.add(id);
+        else if (!ids.has(id))
+          report(id, unreadable(id) ? statuses.get(id) : 'limit');
       }
+      statuses.forEach((_, id) => canvases.has(id) || statuses.delete(id));
       for (const id of ids) {
         const canvas = canvases.get(id)!;
         if (inFlight.has(id)) continue;
-        if (statuses.get(id) === 'tainted') continue;
+        if (statuses.get(id) === 'tainted' && !resend.has(id)) continue;
 
         // The browser throws if the canvas is 0 in size
         // Uncaught (in promise) DOMException: Failed to execute 'createImageBitmap' on 'Window': The source image width is 0.
@@ -332,7 +351,6 @@ export class CanvasManager {
       observedIds.forEach((id) => {
         if (ids.has(id)) return;
         inFlight.delete(id);
-        statuses.delete(id);
         if (worker) worker.postMessage({ kind: 'forget', id });
         else encoder?.forget(id);
       });

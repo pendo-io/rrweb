@@ -624,8 +624,8 @@ export const CANVAS_STATUS_TAG = 'rrweb-canvas-status';
 
 export type canvasStatusPayload = {
   id: number;
-  status: 'unreadable' | 'readable';
-  reason?: 'webgl-blank' | 'tainted' | 'encode-error';
+  status: 'unreadable' | 'readable' | 'skipped';
+  reason?: 'webgl-blank' | 'tainted' | 'encode-error' | 'limit';
   context: '2d' | 'webgl' | 'webgl2' | 'bitmaprenderer' | 'unknown';
   width: number;
   height: number;

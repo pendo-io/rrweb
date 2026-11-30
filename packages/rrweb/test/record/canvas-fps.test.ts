@@ -142,6 +142,40 @@ describe('record canvas FPS', () => {
     });
   });
 
+  it('gives a tainted canvas slot to one left out by maxCanvases', async () => {
+    const { port } = server.address() as AddressInfo;
+    await page.evaluate(async (src) => {
+      const image = new Image();
+      image.src = src;
+      await image.decode();
+      const canvases = Array.from({ length: 8 }, () =>
+        document.body.appendChild(document.createElement('canvas')),
+      );
+      canvases[0].getContext('2d')!.drawImage(image, 0, 0);
+      canvases
+        .slice(1)
+        .forEach((c) => c.getContext('2d')!.fillRect(0, 0, 9, 9));
+      (window as any).start();
+    }, `http://127.0.0.1:${port}/html/assets/robot.png`);
+    await page.waitForTimeout(1500);
+
+    const sent = statuses().map((s) => [s.id, s.reason ?? s.status]);
+    const left = sent.filter(([, r]) => r === 'limit').map(([id]) => id);
+    const tainted = sent.find(([, r]) => r === 'tainted')![0];
+    expect(left).toHaveLength(3);
+    expect(sent).toEqual([
+      ...left.map((id) => [id, 'limit']),
+      [tainted, 'tainted'],
+      [left[0], 'readable'],
+    ]);
+    const frames = new Set(frameIds());
+    expect(frames.size).toBe(5);
+    expect(frames).toContain(left[0]);
+    expect([tainted, ...left.slice(1)].some((id) => frames.has(id))).toBe(
+      false,
+    );
+  });
+
   it.each([
     ['before record()', true, false],
     ['before a checkout', false, true],
