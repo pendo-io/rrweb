@@ -37,6 +37,8 @@ With image snapshots, a WebGL canvas that reads back fully transparent is report
 
 Image snapshots sample at most `canvasOptions.maxCanvases` canvases (default 5, `Infinity` for no cap). Canvases that can't be read (`tainted`, `webgl-blank`) only get a slot that no readable canvas needs. Each canvas left out is reported once (status `skipped` with reason `limit`, or its unreadable reason), and again after each full snapshot. When a sampled canvas is removed or becomes unreadable, its slot goes to a left-out canvas, which then sends `readable` with its first frame.
 
+A WebGL context created before `record()` is found by briefly wrapping the WebGL `clear`, `drawArrays` and `drawElements` methods (plus the WebGL2 instanced and range draws). The wrappers are removed once every canvas present at `record()` has a known context or has left the page, and at most 10 s after `record()`. They are not installed when no canvas exists at `record()`. On stop or `record.stopCanvas()`, a method is restored only if it is still ours, so a wrapper another script added later stays. Not covered: a pre-existing context that first draws after 10 s, whose canvas is added to the page after `record()`, or whose canvas leaves the page and comes back after the wrappers are removed; draws through `clearBuffer*`, `blitFramebuffer` or extensions (`ANGLE_instanced_arrays`, `WEBGL_multi_draw`); and contexts in iframes (only the top window is wrapped). These canvases are still recorded, but a blank `preserveDrawingBuffer: false` read is replayed as blank and not reported as `webgl-blank`.
+
 Enable replaying Canvas：
 
 ```js

@@ -63,6 +63,7 @@ export default function initCanvasContextObserver(
   };
 }
 
+const GL_TAGGER_MAX_MS = 10_000;
 const GL_DRAWS = ['clear', 'drawArrays', 'drawElements'];
 const GL2_DRAWS = [
   ...GL_DRAWS,
@@ -71,32 +72,47 @@ const GL2_DRAWS = [
   'drawRangeElements',
 ];
 
-export function initWebGLContextTagger(win: IWindow): listenerHandler {
+export function initWebGLContextTagger(win: IWindow): {
+  check: listenerHandler;
+  reset: listenerHandler;
+} {
+  let pending = Array.from(win.document.querySelectorAll('canvas')).filter(
+    (canvas) => !('__context' in canvas),
+  );
   const handlers: listenerHandler[] = [];
+  let done = !pending.length;
   const targets: Array<[string, { prototype: object } | undefined, string[]]> =
     [
       ['webgl', win.WebGLRenderingContext, GL_DRAWS],
       ['webgl2', win.WebGL2RenderingContext, GL2_DRAWS],
     ];
   for (const [ctxName, ctor, methods] of targets) {
-    if (!ctor) continue;
+    if (!ctor || done) continue;
+    const proto = ctor.prototype as Record<string, unknown>;
     for (const method of methods) {
-      handlers.push(
-        patch(ctor.prototype, method, function (original) {
-          return function (
-            this: WebGLRenderingContext,
-            ...args: Array<unknown>
-          ) {
-            if (!('__context' in this.canvas)) {
-              (this.canvas as ICanvas).__context = ctxName;
-            }
-            return (original as (...a: unknown[]) => unknown).apply(this, args);
-          };
-        }),
-      );
+      const restore = patch(proto, method, function (original) {
+        return function (this: WebGLRenderingContext, ...args: Array<unknown>) {
+          if (!done && !('__context' in this.canvas)) {
+            (this.canvas as ICanvas).__context = ctxName;
+          }
+          return (original as (...a: unknown[]) => unknown).apply(this, args);
+        };
+      });
+      const wrapped = proto[method];
+      handlers.push(() => proto[method] === wrapped && restore());
     }
   }
-  return () => {
-    handlers.forEach((h) => h());
+  const reset = () => {
+    done = true;
+    clearTimeout(timer);
+    pending = [];
+    handlers.splice(0).forEach((h) => h());
   };
+  const timer = done ? undefined : setTimeout(reset, GL_TAGGER_MAX_MS);
+  const check = () => {
+    if (done) return;
+    pending = pending.filter((c) => !('__context' in c) && c.isConnected);
+    if (!pending.length) reset();
+  };
+  return { check, reset };
 }

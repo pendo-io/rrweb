@@ -551,3 +551,110 @@ describe('CanvasManager FPS observer', () => {
     expect(worker.postMessage).not.toHaveBeenCalledWith({ kind: 'reset' });
   });
 });
+
+describe('WebGL context tagger', () => {
+  const GL1 = ['clear', 'drawArrays', 'drawElements'];
+  const GL2 = [
+    ...GL1,
+    'drawArraysInstanced',
+    'drawElementsInstanced',
+    'drawRangeElements',
+  ];
+  let gl: Record<string, any>;
+  let natives: Map<object, Record<string, unknown>>;
+  const fakeGL = (methods: string[]) => {
+    const proto: Record<string, unknown> = {};
+    methods.forEach((m) => (proto[m] = vi.fn()));
+    return { prototype: proto };
+  };
+  const wrapped = () =>
+    [...natives].flatMap(([proto, native]) =>
+      Object.keys(native).filter((m) => proto[m] !== native[m]),
+    ).length;
+  const draw = (canvas: HTMLCanvasElement, ctx = 'webgl', method = 'clear') =>
+    gl[ctx].prototype[method].call({ canvas });
+  const pageCanvas = () =>
+    Object.assign(addCanvas(), { getContext: () => null });
+
+  beforeEach(() => {
+    gl = { webgl: fakeGL(GL1), webgl2: fakeGL(GL2) };
+    natives = new Map(
+      Object.values(gl).map((c) => [c.prototype, { ...c.prototype }]),
+    );
+    vi.stubGlobal('WebGLRenderingContext', gl.webgl);
+    vi.stubGlobal('WebGL2RenderingContext', gl.webgl2);
+    vi.setSystemTime(0);
+  });
+
+  it('installs no draw wrappers when no canvas exists at record()', async () => {
+    start();
+    const canvas = pageCanvas();
+    draw(canvas);
+    await tick(1000);
+    expect([wrapped(), '__context' in canvas]).toEqual([0, false]);
+  });
+
+  it.each([
+    ['webgl', 'drawArrays'],
+    ['webgl2', 'drawRangeElements'],
+  ])(
+    'removes the wrappers at the next sample once every %s canvas from record() is tagged',
+    async (ctx, method) => {
+      const [a, b] = [pageCanvas(), pageCanvas()];
+      start();
+      expect(wrapped()).toBe(9);
+      draw(a, ctx, method);
+      await tick(1000);
+      expect(wrapped()).toBe(9);
+      draw(b, ctx);
+      expect([a, b].map((c) => (c as never)['__context'])).toEqual([ctx, ctx]);
+      await tick(2000);
+      expect(wrapped()).toBe(0);
+    },
+  );
+
+  it('removes the wrappers once the canvas from record() leaves the page', async () => {
+    const canvas = pageCanvas();
+    start();
+    canvas.remove();
+    await tick(1000);
+    expect(wrapped()).toBe(0);
+  });
+
+  it('tags a canvas that first draws later, and gives up after 10 s', async () => {
+    const [a, b] = [pageCanvas(), pageCanvas()];
+    start();
+    await tick(1000, 9000);
+    draw(a, 'webgl2', 'drawElements');
+    expect((a as never)['__context']).toBe('webgl2');
+    vi.advanceTimersByTime(9900);
+    expect(wrapped()).toBe(9);
+    vi.advanceTimersByTime(100);
+    draw(b);
+    expect([wrapped(), '__context' in b]).toEqual([0, false]);
+  });
+
+  it('gives up after 10 s even when no sample runs', () => {
+    pageCanvas();
+    start({ initialSnapshotDelayMs: 15000 });
+    vi.advanceTimersByTime(10000);
+    expect(wrapped()).toBe(0);
+  });
+
+  it('keeps a wrapper added after ours on stop, and ours stops tagging', async () => {
+    const canvas = pageCanvas();
+    start();
+    const ours = gl.webgl.prototype.drawArrays;
+    const lib = vi.fn(function (this: unknown) {
+      return ours.call(this);
+    });
+    gl.webgl.prototype.drawArrays = lib;
+    manager.reset();
+    manager.reset();
+    draw(canvas, 'webgl', 'drawArrays');
+    expect(gl.webgl.prototype.drawArrays).toBe(lib);
+    expect([lib.mock.calls.length, '__context' in canvas]).toEqual([1, false]);
+    natives.get(gl.webgl.prototype)!.drawArrays = lib;
+    expect(wrapped()).toBe(0);
+  });
+});
