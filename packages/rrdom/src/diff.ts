@@ -261,7 +261,7 @@ function diffAfterUpdatingChildren(
             image.onload = () => {
               const ctx = (oldElement as HTMLCanvasElement).getContext('2d');
               if (ctx) {
-                ctx.drawImage(image, 0, 0, image.width, image.height);
+                ctx.drawImage(image, 0, 0, ctx.canvas.width, ctx.canvas.height);
               }
             };
             image.src = rrCanvasElement.rr_dataURL;
@@ -348,7 +348,7 @@ function diffProps(
       image.onload = () => {
         const ctx = (oldTree as HTMLCanvasElement).getContext('2d');
         if (ctx) {
-          ctx.drawImage(image, 0, 0, image.width, image.height);
+          ctx.drawImage(image, 0, 0, ctx.canvas.width, ctx.canvas.height);
         }
       };
     } else if (newTree.tagName === 'IFRAME' && name === 'srcdoc') continue;

@@ -42,7 +42,10 @@ export default function initCanvas2DMutationObserver(
             this: CanvasRenderingContext2D,
             ...args: Array<unknown>
           ) {
-            if (!isBlocked(this.canvas, blockClass, blockSelector, true)) {
+            if (
+              !(this.canvas as { __rrwebScratch?: true }).__rrwebScratch &&
+              !isBlocked(this.canvas, blockClass, blockSelector, true)
+            ) {
               // Using setTimeout as toDataURL can be heavy
               // and we'd rather not block the main thread
               nativeSetTimeout(() => {

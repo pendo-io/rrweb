@@ -459,6 +459,199 @@ iframe.contentDocument.querySelector('center').clientHeight
     );
     expect(snapshotResult).toMatchSnapshot();
   });
+
+  describe('canvas first frame', () => {
+    const webp = { type: 'image/webp', quality: 0.4, maxDimension: 480 };
+
+    async function firstFrames(
+      setup: string,
+      options: object = { recordCanvas: true, dataURLOptions: webp },
+    ) {
+      const page = await browser.newPage();
+      await page.goto(`${serverURL}/html/picture.html`, { waitUntil: 'load' });
+      await page.evaluate(code);
+      return (await page.evaluate(`(async () => {
+        document.body.innerHTML = '';
+        const add = (id, width, height, className) => {
+          const c = document.body.appendChild(document.createElement('canvas'));
+          Object.assign(c, { id, width, height });
+          if (className) c.className = className;
+          return c;
+        };
+        const draw = (c) => {
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = 'red';
+          ctx.fillRect(0, 0, c.width, c.height);
+          return c;
+        };
+        const gl = (c, preserveDrawingBuffer) => {
+          const g = c.getContext('webgl', { preserveDrawingBuffer });
+          g.clearColor(1, 0, 0, 1);
+          g.clear(g.COLOR_BUFFER_BIT);
+          return c;
+        };
+        const frame = () =>
+          new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        ${setup}
+        const reads = [];
+        const { toDataURL } = HTMLCanvasElement.prototype;
+        const { drawImage } = CanvasRenderingContext2D.prototype;
+        HTMLCanvasElement.prototype.toDataURL = function (...a) {
+          reads.push(this.id || 'other');
+          return toDataURL.apply(this, a);
+        };
+        CanvasRenderingContext2D.prototype.drawImage = function (src, ...a) {
+          reads.push(src.id || 'other');
+          return drawImage.call(this, src, ...a);
+        };
+        const snap = rrwebSnapshot.snapshot(document, ${JSON.stringify(
+          options,
+        )});
+        HTMLCanvasElement.prototype.toDataURL = toDataURL;
+        CanvasRenderingContext2D.prototype.drawImage = drawImage;
+        const canvases = {};
+        const walk = async (n) => {
+          if (n.tagName === 'canvas') {
+            const a = n.attributes;
+            const c = (canvases[a.id || a.class] = {
+              keys: Object.keys(a).sort(),
+              status: a.rr_canvasStatus,
+            });
+            if (a.rr_dataURL) {
+              c.dataURL = a.rr_dataURL;
+              c.type = a.rr_dataURL.slice(5, a.rr_dataURL.indexOf(';'));
+              const img = new Image();
+              img.src = a.rr_dataURL;
+              await img.decode();
+              c.size = [img.width, img.height];
+            }
+          }
+          for (const child of n.childNodes || []) await walk(child);
+        };
+        await walk(snap);
+        return { canvases, reads, expected: window.expected };
+      })()`)) as Record<string, any>;
+    }
+
+    const plain = ['height', 'id', 'width'];
+    const marked = [...plain, 'rr_canvasStatus'].sort();
+
+    it('downscales a 2000 px canvas to maxDimension with a single encode', async () => {
+      const { canvases, reads } = await firstFrames(
+        `draw(add('big', 2000, 1000));`,
+      );
+      expect(canvases.big).toMatchObject({
+        type: 'image/webp',
+        size: [480, 240],
+      });
+      expect(reads).toEqual(['big', 'other']);
+    });
+
+    it('keeps the aspect ratio of thin canvases and never upscales', async () => {
+      const { canvases } = await firstFrames(`
+        draw(add('tall', 1, 5000));
+        draw(add('tiny', 10, 10));
+      `);
+      expect(canvases.tall.size).toEqual([1, 480]);
+      expect(canvases.tiny.size).toEqual([10, 10]);
+    });
+
+    it('keeps the full-size picture when maxDimension is not set', async () => {
+      const { canvases, expected } = await firstFrames(
+        `window.expected = draw(add('big', 2000, 1000)).toDataURL('image/webp', 0.4);`,
+        { recordCanvas: true, dataURLOptions: { ...webp, maxDimension: 0 } },
+      );
+      expect(canvases.big.dataURL).toBe(expected);
+      expect(canvases.big.size).toEqual([2000, 1000]);
+    });
+
+    it('adds nothing for blank or zero-size canvases', async () => {
+      const { canvases } = await firstFrames(`
+        add('blank', 300, 150).getContext('2d');
+        add('untouched', 300, 150);
+        add('empty', 0, 0);
+      `);
+      expect(Object.values(canvases)).toEqual(Array(3).fill({ keys: plain }));
+    });
+
+    it('captures readable WebGL and marks composited unreadable WebGL', async () => {
+      const { canvases } = await firstFrames(`
+        gl(add('kept', 800, 400), true).__context = 'webgl';
+        gl(add('keptUntagged', 800, 400), true);
+        gl(add('lost', 800, 400), false).__context = 'webgl';
+        gl(add('lostUntagged', 800, 400), false);
+        await frame();
+        performance.now = () => 0;
+      `);
+      expect(canvases.kept.size).toEqual([480, 240]);
+      expect(canvases.kept.status).toBeUndefined();
+      expect(canvases.keptUntagged.size).toEqual([480, 240]);
+      expect(canvases.lost).toEqual({ keys: marked, status: 'webgl-blank' });
+      expect(canvases.lostUntagged).toEqual({ keys: plain });
+    });
+
+    it('never reads blocked canvases', async () => {
+      const setup = `
+        draw(add('a', 100, 100, 'rr-block'));
+        draw(add('b', 100, 100, 'secret'));
+        draw(add('ok', 100, 100));
+      `;
+      const blocked = ['class', 'rr_height', 'rr_width'];
+      for (const dataURLOptions of [webp, { type: 'image/webp' }]) {
+        const { canvases, reads } = await firstFrames(setup, {
+          recordCanvas: true,
+          blockSelector: '.secret',
+          dataURLOptions,
+        });
+        expect(canvases['rr-block'].keys).toEqual(blocked);
+        expect(canvases.secret.keys).toEqual(blocked);
+        expect(canvases.ok.dataURL).toMatch(/^data:image\/webp;base64,/);
+        expect(reads).toEqual(['ok', 'other']);
+      }
+    });
+
+    it('marks tainted canvases and still encodes the next ones', async () => {
+      const { canvases } = await firstFrames(`
+        const img = new Image();
+        img.src = location.origin.replace('localhost', '127.0.0.1') + '/images/robot.png';
+        await img.decode();
+        add('tainted', 200, 200).getContext('2d').drawImage(img, 0, 0);
+        draw(add('after', 200, 200));
+      `);
+      expect(canvases.tainted).toEqual({ keys: marked, status: 'tainted' });
+      expect(canvases.after.type).toBe('image/webp');
+    });
+
+    it('defers canvases once the time budget is spent until the next second', async () => {
+      const { canvases } = await firstFrames(`
+        for (let i = 0; i < 4; i++) draw(add('c' + i, 100, 100));
+        const times = [0, 20, 40, 60, 80, 1100, 1120];
+        performance.now = () => times.shift();
+      `);
+      expect(canvases.c0.type).toBe('image/webp');
+      expect(canvases.c1.type).toBe('image/webp');
+      expect(canvases.c2.status).toBe('deferred');
+      expect(canvases.c3.type).toBe('image/webp');
+    });
+
+    it('replays a downscaled picture at the canvas size', async () => {
+      const page = await browser.newPage();
+      await page.goto(`${serverURL}/html/picture.html`, { waitUntil: 'load' });
+      await page.evaluate(code);
+      const corner = await page.evaluate(`(async () => {
+        const small = document.createElement('canvas');
+        small.getContext('2d').fillRect(0, 0, 300, 150);
+        const attributes = { width: 600, height: 300, rr_dataURL: small.toDataURL() };
+        const node = rrwebSnapshot.buildNodeWithSN(
+          { type: 2, id: 1, tagName: 'canvas', attributes, childNodes: [] },
+          { doc: document, mirror: new rrwebSnapshot.Mirror(), cache: rrwebSnapshot.createCache() },
+        );
+        await new Promise((r) => setTimeout(r, 200));
+        return node.getContext('2d').getImageData(599, 299, 1, 1).data[3];
+      })()`);
+      expect(corner).toBe(255);
+    });
+  });
 });
 
 describe('iframe integration tests', function (this: ISuite) {
