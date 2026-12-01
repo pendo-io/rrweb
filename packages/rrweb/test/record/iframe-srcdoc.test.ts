@@ -222,6 +222,33 @@ describe('record iframe srcdoc', () => {
       expect(JSON.stringify(documents[0])).toContain('added report text');
     });
 
+    it('captures srcdoc set after the iframe was recorded', async () => {
+      await start('');
+      await page.evaluate(() => {
+        const late = document.createElement('iframe');
+        late.id = 'late';
+        late.setAttribute('sandbox', 'allow-scripts');
+        document.body.appendChild(late);
+      });
+      await page.waitForTimeout(400);
+      await page.evaluate(() =>
+        document
+          .getElementById('late')!
+          .setAttribute(
+            'srcdoc',
+            '<p>late report text</p><p class="rr-mask">late secret text</p>',
+          ),
+      );
+      await settle();
+
+      const documents = attachedDocuments();
+
+      expect(documents.length).toBe(1);
+      expect(JSON.stringify(documents[0])).toContain('late report text');
+      expect(JSON.stringify(events)).not.toContain('late secret text');
+      expect(pageErrors).toEqual([]);
+    });
+
     it('records an opaque sandbox set later as allow-same-origin, once', async () => {
       await start('<iframe id="plain"></iframe>');
       await page.evaluate(() => {
