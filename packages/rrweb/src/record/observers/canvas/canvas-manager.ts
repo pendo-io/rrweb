@@ -152,7 +152,7 @@ export class CanvasManager {
       blockSelector,
       forcePreserveDrawingBuffer,
     );
-    const glTaggerReset = initWebGLContextTagger(win);
+    const glTagger = initWebGLContextTagger(win);
     const inFlight: Set<number> = new Set();
     const statuses: Map<number, canvasStatusPayload['reason']> = new Map();
     let resend: Set<number> = new Set();
@@ -367,6 +367,7 @@ export class CanvasManager {
       )
         return;
       lastSnapshotTime = timestamp;
+      glTagger.check();
       busy = true;
       void snapshotCanvases().finally(() => (busy = false));
     };
@@ -379,7 +380,7 @@ export class CanvasManager {
       stopped = true;
       this.onFullSnapshotCb = undefined;
       canvasContextReset();
-      glTaggerReset();
+      glTagger.reset();
       clearTimeout(startTimeout);
       cancelAnimationFrame(rafId);
       worker?.terminate?.();

@@ -91,6 +91,94 @@ describe('record canvas FPS', () => {
     ]);
   });
 
+  it('takes the draw wrappers off once pre-existing contexts are tagged; later contexts still tagged', async () => {
+    const result = await page.evaluate(async () => {
+      const native = () =>
+        [WebGLRenderingContext, WebGL2RenderingContext].every((c) =>
+          ['clear', 'drawArrays', 'drawElements'].every((m) =>
+            String((c.prototype as any)[m]).includes('[native code]'),
+          ),
+        );
+      const gl2 = document.body
+        .appendChild(document.createElement('canvas'))
+        .getContext('webgl2')!;
+      (window as any).start({ forcePreserveDrawingBuffer: false });
+      const wrappedAtStart = !native();
+      gl2.clear(gl2.COLOR_BUFFER_BIT);
+      await new Promise((r) => setTimeout(r, 600));
+      const gl = document.body
+        .appendChild(document.createElement('canvas'))
+        .getContext('webgl')!;
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      await new Promise((r) => setTimeout(r, 600));
+      return [wrappedAtStart, native()];
+    });
+
+    expect(result).toEqual([true, true]);
+    expect(statuses().map((s) => [s.reason, s.context])).toEqual([
+      ['webgl-blank', 'webgl2'],
+      ['webgl-blank', 'webgl'],
+    ]);
+  });
+
+  it('does not keep canvases from record() alive once removed or stopped', async () => {
+    const gc = async () => {
+      const cdp = await page.target().createCDPSession();
+      await cdp.send('HeapProfiler.collectGarbage');
+      await cdp.detach();
+    };
+    const alive = () =>
+      page.evaluate(() =>
+        (window as any).refs.map((r: { deref(): unknown }) => !!r.deref()),
+      );
+    await page.evaluate(async () => {
+      const win = window as any;
+      const [a, b] = [0, 1].map(() =>
+        document.body.appendChild(document.createElement('canvas')),
+      );
+      a.className = 'rr-block';
+      win.refs = [a, b].map((c) => new win.WeakRef(c));
+      win.stop = win.start();
+      await new Promise((r) => setTimeout(r, 300));
+      b.remove();
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    await gc();
+    expect(await alive()).toEqual([true, false]);
+    await page.evaluate(async () => {
+      document.querySelector('canvas')!.remove();
+      await new Promise((r) => setTimeout(r));
+      (window as any).stop();
+      await new Promise((r) => setTimeout(r, 600));
+    });
+    await gc();
+    expect(await alive()).toEqual([false, false]);
+  });
+
+  it('keeps a draw wrapper added after ours on stopCanvas', async () => {
+    const result = await page.evaluate(() => {
+      document.body.appendChild(document.createElement('canvas'));
+      (window as any).start();
+      const proto = WebGL2RenderingContext.prototype;
+      const ours = proto.drawArrays;
+      let calls = 0;
+      const lib: typeof ours = function (this: WebGL2RenderingContext, ...a) {
+        calls++;
+        return ours.apply(this, a);
+      };
+      proto.drawArrays = lib;
+      (window as any).rrweb.record.stopCanvas();
+      const gl = document.createElement('canvas').getContext('webgl2')!;
+      gl.drawArrays(gl.TRIANGLES, 0, 0);
+      return [
+        proto.drawArrays === lib,
+        calls,
+        String(proto.clear).includes('[native code]'),
+      ];
+    });
+    expect(result).toEqual([true, 1, true]);
+  });
+
   it.each([
     [{}, true],
     [{ forcePreserveDrawingBuffer: false }, false],
