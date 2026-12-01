@@ -438,7 +438,8 @@ function onSrcdocIframeLoaded(
       session: srcdocSession,
     }),
   );
-  nativeSetTimeout(() => attachSrcdocDocument(iframeEl, true), 0);
+  if (iframeEl.hasAttribute('srcdoc'))
+    nativeSetTimeout(() => attachSrcdocDocument(iframeEl, true), 0);
   if (!srcdocLoadListeners.has(iframeEl)) {
     srcdocLoadListeners.add(iframeEl);
     iframeEl.addEventListener('load', () =>
@@ -1353,10 +1354,7 @@ export function serializeNodeWithId(
       },
       iframeLoadTimeout,
     );
-    if (
-      onIframeLoad &&
-      (n as HTMLIFrameElement).hasAttribute('srcdoc')
-    ) {
+    if (onIframeLoad) {
       onSrcdocIframeLoaded(
         n as HTMLIFrameElement,
         mirror,
