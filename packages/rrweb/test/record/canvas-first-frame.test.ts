@@ -400,4 +400,226 @@ describe('record canvas first frame', () => {
     ).toEqual([]);
     expect(reads).toEqual([]);
   });
+
+  const shadowCanvases = (
+    options: object,
+    guard?: 'appendChild' | 'parseFromString',
+  ) =>
+    page.evaluate(
+      async (options, guard) => {
+        const reads: string[] = [];
+        const spy = (win: any) => {
+          const proto = win.CanvasRenderingContext2D.prototype;
+          const { drawImage } = proto;
+          proto.drawImage = function (this: any, source: any, ...rest: any[]) {
+            if (source.isConnected && source.id) reads.push(source.id);
+            return drawImage.call(this, source, ...rest);
+          };
+        };
+        spy(window);
+        window.createImageBitmap = (source: any) => {
+          reads.push(`frame:${source.id}`);
+          return new Promise(() => undefined);
+        };
+        let hosts = 0;
+        let parses = 0;
+        customElements.define(
+          'x-host',
+          class extends HTMLElement {
+            constructor() {
+              super();
+              hosts--;
+            }
+          },
+        );
+        const el = (parent: Node, tag: string, className = '') => {
+          if (tag === 'x-host' && parent.ownerDocument === document) hosts++;
+          const node = parent.ownerDocument!.createElement(tag);
+          node.className = className;
+          return parent.appendChild(node);
+        };
+        const shadow = (parent: Node, className = '', mode = 'open') =>
+          el(parent, 'x-host', className).attachShadow({
+            mode: mode as ShadowRootMode,
+          });
+        const add = (parent: Node, id: string) => {
+          const canvas = el(parent, 'canvas', id) as HTMLCanvasElement;
+          canvas.id = id;
+          canvas.getContext('2d')!.fillRect(0, 0, 10, 10);
+          return canvas;
+        };
+        const body = document.body;
+        const masked = shadow(el(body, 'div', 'mask'));
+        add(masked, 'inMaskedParent');
+        el(masked, 'p').textContent = 'secret text';
+        add(shadow(body, 'mask'), 'inMaskedHost');
+        add(shadow(shadow(el(body, 'div', 'mask'))), 'nested');
+        add(shadow(el(shadow(body), 'div', 'mask')), 'maskInShadow');
+        add(shadow(el(body, 'div', 'mask'), '', 'closed'), 'closed');
+        add(shadow(body), 'plainShadow');
+        add(body, 'plain');
+        add(
+          el(shadow(el(body, 'div', 'outer')), 'div', 'inner'),
+          'crossBoundary',
+        );
+        const list = el(body, 'div', 'list');
+        el(list, 'div');
+        add(shadow(list), 'nthChildLimit');
+        add(shadow(el(body, 'div', 'MASK')), 'quirks');
+        const later = shadow(body);
+        const laterIgnored = shadow(body);
+        const frame = el(body, 'iframe') as HTMLIFrameElement;
+        frame.srcdoc = '<body></body>';
+        await new Promise((r) => frame.addEventListener('load', r));
+        spy(frame.contentWindow);
+        add(shadow(el(frame.contentDocument!.body, 'div', 'mask')), 'inFrame');
+        add(shadow(frame.contentDocument!.body), 'plainInFrame');
+        add(
+          shadow(el(frame.contentDocument!.body, 'div', 'MASK')),
+          'upperInFrame',
+        );
+        if (guard === 'parseFromString') {
+          DOMParser.prototype.parseFromString = () => {
+            parses++;
+            throw new TypeError('TrustedHTML');
+          };
+        }
+        if (guard === 'appendChild') {
+          const { appendChild } = Node.prototype;
+          Node.prototype.appendChild = function <T extends Node>(
+            this: Node,
+            node: T,
+          ): T {
+            if (!this.ownerDocument?.defaultView) throw new Error('guard');
+            return appendChild.call(this, node) as T;
+          };
+        }
+        performance.now = () => 0;
+        const { record } = (window as any).rrweb;
+        record({
+          emit: (window as any).emit,
+          recordCanvas: true,
+          sampling: { canvas: 2 },
+          dataURLOptions: {
+            type: 'image/webp',
+            quality: 0.4,
+            maxDimension: 480,
+          },
+          ...options,
+        });
+        await new Promise((r) => setTimeout(r, 100));
+        (later.host as HTMLElement).className = 'rr-block';
+        add(later, 'addedInBlocked');
+        (laterIgnored.host as HTMLElement).className = 'ignore';
+        add(laterIgnored, 'addedInIgnored');
+        add(shadow(body, 'mask'), 'addedInMasked');
+        await new Promise((r) => setTimeout(r, 1000));
+        return { reads, hosts, parses };
+      },
+      options,
+      guard,
+    );
+
+  const canvasesById = () =>
+    Object.fromEntries(
+      events
+        .flatMap((e: any) =>
+          e.type === EventType.FullSnapshot
+            ? canvasAttributes(e.data.node)
+            : (e.data?.adds ?? []).flatMap((a: any) =>
+                canvasAttributes(a.node),
+              ),
+        )
+        .map((c: any) => [c.class, c]),
+    );
+
+  const mask = '.mask,.outer .inner,.list > :nth-child(2)';
+
+  it('never reads a canvas inside the shadow root of a blocked or masked host', async () => {
+    const { reads, hosts } = await shadowCanvases({
+      blockSelector: `.ignore,canvas:is(${mask}),:is(${mask}) canvas`,
+      maskTextSelector: '.mask',
+    });
+    const canvases = canvasesById();
+    for (const id of [
+      'inMaskedParent',
+      'inMaskedHost',
+      'nested',
+      'maskInShadow',
+      'addedInBlocked',
+      'addedInIgnored',
+      'addedInMasked',
+      'inFrame',
+      'crossBoundary',
+      'quirks',
+    ]) {
+      expect(canvases[id]).toEqual({
+        class: id,
+        rr_width: expect.any(String),
+        rr_height: expect.any(String),
+      });
+    }
+    expect(canvases.closed).toBeUndefined();
+    for (const id of [
+      'plain',
+      'plainShadow',
+      'plainInFrame',
+      'upperInFrame',
+      'nthChildLimit',
+    ]) {
+      expect(canvases[id].rr_dataURL).toEqual(expect.any(String));
+    }
+    expect(reads.filter((id) => !id.startsWith('frame:')).sort()).toEqual([
+      'nthChildLimit',
+      'plain',
+      'plainInFrame',
+      'plainShadow',
+      'upperInFrame',
+    ]);
+    expect(reads.filter((id) => id.startsWith('frame:'))).toEqual([
+      'frame:plain',
+    ]);
+    expect(hosts).toBe(0);
+    const json = JSON.stringify(events);
+    expect(json).not.toContain('secret text');
+    expect(json).toContain('****** ****');
+  });
+
+  it('keeps shadow canvases without a block selector, still blocking by block class', async () => {
+    const { reads } = await shadowCanvases({});
+    const canvases = canvasesById();
+    for (const id of ['inMaskedParent', 'inMaskedHost', 'nested', 'plain']) {
+      expect(canvases[id].rr_dataURL).toEqual(expect.any(String));
+    }
+    expect(canvases.addedInBlocked).toEqual(
+      expect.objectContaining({ rr_width: expect.any(String) }),
+    );
+    expect(reads).toContain('inMaskedHost');
+  });
+
+  it('blocks shadow canvases when the selector check throws', async () => {
+    const { reads } = await shadowCanvases(
+      { blockSelector: `canvas:is(${mask}),:is(${mask}) canvas` },
+      'appendChild',
+    );
+    const canvases = canvasesById();
+    for (const id of ['inMaskedParent', 'plainShadow']) {
+      expect(canvases[id].rr_dataURL).toBeUndefined();
+    }
+    expect(canvases.plain.rr_dataURL).toEqual(expect.any(String));
+    expect(reads).not.toContain('inMaskedParent');
+  });
+
+  it('checks standards-mode shadow canvases without DOMParser', async () => {
+    const { reads, parses } = await shadowCanvases(
+      { blockSelector: `canvas:is(${mask}),:is(${mask}) canvas` },
+      'parseFromString',
+    );
+    expect(parses).toBe(1);
+    const canvases = canvasesById();
+    expect(canvases.inFrame.rr_dataURL).toBeUndefined();
+    expect(canvases.quirks.rr_dataURL).toBeUndefined();
+    expect(canvases.plainInFrame.rr_dataURL).toEqual(expect.any(String));
+    expect(reads).toContain('plainInFrame');
+  });
 });
