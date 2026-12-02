@@ -16,6 +16,7 @@ vi.mock('../../src/record/workers/frame-encoder', async (importActual) => {
     typeof import('../../src/record/workers/frame-encoder')
   >();
   return {
+    ...actual,
     FrameEncoder: function () {
       const { canvas } = realEncoder;
       return canvas ? new actual.FrameEncoder(canvas as never) : encoder;
@@ -567,6 +568,208 @@ describe('CanvasManager FPS observer', () => {
     await tick(2000, 9000);
     expect([encodes(), statuses()]).toEqual([1, []]);
     expect(worker.postMessage).not.toHaveBeenCalledWith({ kind: 'reset' });
+  });
+});
+
+describe('CanvasManager worker replies', () => {
+  const VALID = { ...FRAME, width: 100, height: 50 };
+  const without = (key: string) => {
+    const data: Record<string, unknown> = { ...VALID };
+    delete data[key];
+    return data;
+  };
+  const startEncoding = async () => {
+    addCanvas();
+    start();
+    await tick(1000);
+  };
+  const recordsNextValidReply = async (at: number) => {
+    await tick(at);
+    reply(VALID);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+    expect(drawArgs(0)).toEqual([0, 0, 100, 50]);
+  };
+
+  it('records a valid reply with only the checked fields', async () => {
+    await startEncoding();
+    reply({ ...VALID, extra: 'x', commands: [] });
+    expect(drawArgs(0)).toEqual([0, 0, 100, 50]);
+    expect(JSON.stringify(mutationCb.mock.calls)).not.toContain('extra');
+  });
+
+  it.each([
+    ['gif type', { ...VALID, type: 'image/gif' }],
+    ['html type', { ...VALID, type: 'text/html' }],
+    ['upper-case type', { ...VALID, type: 'IMAGE/WEBP' }],
+    ['number type', { ...VALID, type: 5 }],
+    ['missing type', without('type')],
+    ['number base64', { ...VALID, base64: 5 }],
+    ['array base64', { ...VALID, base64: ['AA=='] }],
+    ['missing base64', without('base64')],
+    ['other width', { ...VALID, width: 99 }],
+    ['string width', { ...VALID, width: '100' }],
+    ['NaN width', { ...VALID, width: NaN }],
+    ['negative width', { ...VALID, width: -100 }],
+    ['float width', { ...VALID, width: 100.5 }],
+    ['huge width', { ...VALID, width: 1e9 }],
+    ['missing width', without('width')],
+    ['other height', { ...VALID, height: 51 }],
+    ['string height', { ...VALID, height: '50' }],
+    ['NaN height', { ...VALID, height: NaN }],
+    ['negative height', { ...VALID, height: -50 }],
+    ['float height', { ...VALID, height: 49.9 }],
+    ['huge height', { ...VALID, height: Infinity }],
+    ['missing height', without('height')],
+  ])('drops a reply with %s and frees the slot', async (_, data) => {
+    await startEncoding();
+    reply(data);
+    expect([mutationCb.mock.calls, sent()]).toEqual([[], ['1 encode-error']]);
+    await tick(1500);
+    expect(encodes()).toBe(2);
+    await recordsNextValidReply(2000);
+    expect(sent()).toEqual(['1 encode-error', '1 readable']);
+  });
+
+  it.each([
+    ['unknown id', { ...VALID, id: 2 }],
+    ['string id', { ...VALID, id: '1' }],
+    ['NaN id', { ...VALID, id: NaN }],
+    ['missing id', { ...VALID, id: undefined }],
+  ])('drops a reply with %s and keeps the canvas slot', async (_, data) => {
+    await startEncoding();
+    reply(data);
+    expect([mutationCb.mock.calls, statuses()]).toEqual([[], []]);
+    await tick(1500);
+    expect(encodes()).toBe(1);
+    reply(VALID);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a second reply to one request', async () => {
+    await startEncoding();
+    reply(VALID);
+    reply({ ...VALID, width: 120 });
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+    expect([drawArgs(0), statuses()]).toEqual([[0, 0, 100, 50], []]);
+  });
+
+  it('reports error replies with an unknown reason as encode-error', async () => {
+    await startEncoding();
+    reply({ status: 'error', reason: 'limit' });
+    await tick(1500);
+    reply({ status: 'error', reason: 'webgl-blank' });
+    expect(sent()).toEqual(['1 encode-error']);
+    await recordsNextValidReply(2000);
+  });
+
+  it('a bad frame does not report a tainted canvas readable', async () => {
+    await startEncoding();
+    reply({ status: 'error', reason: 'tainted' });
+    manager.onFullSnapshot();
+    await tick(1500);
+    reply({ ...VALID, type: 'text/html' });
+    expect(sent()).toEqual(['1 tainted', '1 encode-error']);
+  });
+
+  it('reads each reply field once', async () => {
+    await startEncoding();
+    let reads = 0;
+    worker.onmessage({
+      data: {
+        ...VALID,
+        get id() {
+          return ++reads === 1 ? 1 : 2;
+        },
+      },
+    });
+    expect(mutationCb.mock.calls.map(([m]) => m.id)).toEqual([1]);
+  });
+
+  it('ignores replies that are not objects', async () => {
+    await startEncoding();
+    for (const data of [null, undefined, 'x', 5])
+      expect(() => worker.onmessage({ data })).not.toThrow();
+    expect(mutationCb).not.toHaveBeenCalled();
+    reply(VALID);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads no fields from a __proto__ key', async () => {
+    await startEncoding();
+    worker.onmessage({
+      data: JSON.parse(
+        `{"id":1,"status":"frame","__proto__":${JSON.stringify(VALID)}}`,
+      ),
+    });
+    expect(mutationCb).not.toHaveBeenCalled();
+    expect(({} as Record<string, unknown>).base64).toBeUndefined();
+    await recordsNextValidReply(1500);
+  });
+
+  it('waits for a pending reply when a canvas comes back at a new size', async () => {
+    const canvas = addCanvas();
+    start();
+    await tick(1000);
+    canvas.width = 0;
+    await tick(1500);
+    canvas.width = 101;
+    await tick(2000);
+    expect(encodes()).toBe(1);
+    reply(VALID);
+    await tick(2500);
+    reply({ ...VALID, width: 101 });
+    expect(sent()).toEqual([]);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+    expect(drawArgs(0)).toEqual([0, 0, 101, 50]);
+  });
+
+  it('drops a reply that lands while its canvas is left out', async () => {
+    const canvas = addCanvas();
+    addCanvas();
+    start({ maxCanvases: 1 });
+    await tick(1000);
+    canvas.width = 0;
+    await tick(1500);
+    canvas.width = 100;
+    await tick(2000);
+    reply(VALID);
+    expect([mutationCb.mock.calls, sent()]).toEqual([
+      [],
+      ['2 limit', '1 limit'],
+    ]);
+  });
+
+  it('drops stale replies for removed canvases and after stop', async () => {
+    const canvas = addCanvas();
+    addCanvas();
+    start();
+    await tick(1000);
+    canvas.remove();
+    await tick(1500);
+    reply(VALID);
+    expect(mutationCb).not.toHaveBeenCalled();
+    manager.stop();
+    reply({ ...VALID, id: 2 });
+    expect([mutationCb.mock.calls, statuses()]).toEqual([[], []]);
+  });
+
+  it('ignores a bad reply in flight at a full snapshot', async () => {
+    await startEncoding();
+    manager.onFullSnapshot();
+    reply({ ...VALID, type: 'text/html' });
+    expect([mutationCb.mock.calls, sent()]).toEqual([[], []]);
+  });
+
+  it('keeps recording valid replies after many bad ones', async () => {
+    await startEncoding();
+    for (let i = 1; i <= 50; i++) {
+      reply({ ...VALID, width: i });
+      worker.onmessage({ data: { ...VALID, id: i + 1 } });
+      await tick(1000 + 500 * i);
+    }
+    expect([encodes(), mutationCb.mock.calls.length]).toEqual([51, 0]);
+    reply(VALID);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
   });
 });
 

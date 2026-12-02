@@ -3,7 +3,7 @@ import type { CanvasWorkerResponse, DataURLOptions } from '@rrweb/types';
 
 const WEBP = 'image/webp';
 const PNG = 'image/png';
-const ALLOWED_TYPES = [WEBP, 'image/jpeg', PNG];
+export const ALLOWED_TYPES: readonly string[] = [WEBP, 'image/jpeg', PNG];
 
 export type FrameCanvas = {
   width: number;

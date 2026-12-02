@@ -19,7 +19,7 @@ import initCanvas2DMutationObserver from './2d';
 import initCanvasContextObserver, { initWebGLContextTagger } from './canvas';
 import initCanvasWebGLMutationObserver from './webgl';
 import ImageBitmapDataURLWorker from '../../workers/image-bitmap-data-url-worker?worker&inline';
-import { FrameEncoder } from '../../workers/frame-encoder';
+import { ALLOWED_TYPES, FrameEncoder } from '../../workers/frame-encoder';
 import type { CanvasOptions } from '../../../types';
 
 const DEFAULT_MAX_CANVASES = 5;
@@ -153,7 +153,7 @@ export class CanvasManager {
       forcePreserveDrawingBuffer,
     );
     const glTagger = initWebGLContextTagger(win);
-    const inFlight: Set<number> = new Set();
+    const inFlight: Map<number, [number, number]> = new Map();
     let stale: Set<number> = new Set();
     const statuses: Map<number, canvasStatusPayload['reason']> = new Map();
     let resend: Set<number> = new Set();
@@ -199,15 +199,26 @@ export class CanvasManager {
     };
 
     const onResponse = (data: CanvasWorkerResponse) => {
-      if (!inFlight.delete(data.id) || stale.delete(data.id)) return;
-      if (data.status === 'error') return report(data.id, data.reason);
-      if (data.status === 'blank' && isUnreadableWebGL(canvases.get(data.id)))
-        return report(data.id, 'webgl-blank');
-      if (stopped || data.status !== 'frame') return;
-      if (statuses.get(data.id) !== 'webgl-blank' || resend.has(data.id))
-        report(data.id);
+      const { id, status, reason, base64, type, width, height } = (data ??
+        {}) as { id: number; type: string; [key: string]: unknown };
+      const size = inFlight.get(id);
+      if (!size) return;
+      inFlight.delete(id);
+      if (stale.delete(id) || !observedIds.has(id)) return;
+      if (status === 'error')
+        return report(id, reason === 'tainted' ? reason : 'encode-error');
+      if (status === 'blank' && isUnreadableWebGL(canvases.get(id)))
+        return report(id, 'webgl-blank');
+      if (stopped || status !== 'frame') return;
+      if (
+        !ALLOWED_TYPES.includes(type) ||
+        typeof base64 !== 'string' ||
+        width !== size[0] ||
+        height !== size[1]
+      )
+        return report(id, 'encode-error');
+      if (statuses.get(id) !== 'webgl-blank' || resend.has(id)) report(id);
 
-      const { id, base64, type, width, height } = data;
       this.mutationCb({
         id,
         type: CanvasContext['2D'],
@@ -265,7 +276,7 @@ export class CanvasManager {
 
     this.onFullSnapshotCb = () => {
       resend = new Set(statuses.keys());
-      stale = new Set(inFlight);
+      stale = new Set(inFlight.keys());
       keepObserved = false;
       worker ? worker.postMessage({ kind: 'reset' }) : encoder?.reset();
     };
@@ -305,6 +316,13 @@ export class CanvasManager {
           report(id, unreadable(id) ? statuses.get(id) : 'limit');
       }
       statuses.forEach((_, id) => canvases.has(id) || statuses.delete(id));
+      observedIds.forEach((id) => {
+        if (ids.has(id)) return;
+        if (inFlight.has(id)) stale.add(id);
+        if (worker) worker.postMessage({ kind: 'forget', id });
+        else encoder?.forget(id);
+      });
+      observedIds = ids;
       for (const id of ids) {
         const canvas = canvases.get(id)!;
         if (inFlight.has(id)) continue;
@@ -316,7 +334,7 @@ export class CanvasManager {
         const { width, height } = canvas;
         if (!width || !height || !canvas.isConnected || stopped) continue;
 
-        inFlight.add(id);
+        inFlight.set(id, [width, height]);
         const skipBlank = isUnreadableWebGL(canvas);
         try {
           const bitmap = await createImageBitmap(canvas);
@@ -356,13 +374,6 @@ export class CanvasManager {
             report(id, 'tainted');
         }
       }
-      observedIds.forEach((id) => {
-        if (ids.has(id)) return;
-        if (inFlight.has(id)) stale.add(id);
-        if (worker) worker.postMessage({ kind: 'forget', id });
-        else encoder?.forget(id);
-      });
-      observedIds = ids;
     };
 
     const takeCanvasSnapshots = (timestamp: DOMHighResTimeStamp) => {
