@@ -154,10 +154,12 @@ export class CanvasManager {
     );
     const glTagger = initWebGLContextTagger(win);
     const inFlight: Set<number> = new Set();
+    let stale: Set<number> = new Set();
     const statuses: Map<number, canvasStatusPayload['reason']> = new Map();
     let resend: Set<number> = new Set();
     let canvases: Map<number, HTMLCanvasElement> = new Map();
     let observedIds: Set<number> = new Set();
+    let keepObserved = true;
     let encoder: FrameEncoder | undefined;
     let stopped = false;
     let busy = false;
@@ -197,7 +199,7 @@ export class CanvasManager {
     };
 
     const onResponse = (data: CanvasWorkerResponse) => {
-      inFlight.delete(data.id);
+      if (!inFlight.delete(data.id) || stale.delete(data.id)) return;
       if (data.status === 'error') return report(data.id, data.reason);
       if (data.status === 'blank' && isUnreadableWebGL(canvases.get(data.id)))
         return report(data.id, 'webgl-blank');
@@ -243,6 +245,7 @@ export class CanvasManager {
       worker?.terminate?.();
       worker = undefined;
       inFlight.clear();
+      stale.clear();
       encoder = new FrameEncoder(win.document.createElement('canvas'));
       timeBetweenSnapshots =
         1000 / Math.min(fps, fallbackMaxFps > 0 ? fallbackMaxFps : 1);
@@ -262,6 +265,8 @@ export class CanvasManager {
 
     this.onFullSnapshotCb = () => {
       resend = new Set(statuses.keys());
+      stale = new Set(inFlight);
+      keepObserved = false;
       worker ? worker.postMessage({ kind: 'reset' }) : encoder?.reset();
     };
 
@@ -286,8 +291,11 @@ export class CanvasManager {
           canvases.set(id, canvas);
       }
       const ids = new Set(
-        [...observedIds].filter((id) => canvases.has(id) && !unreadable(id)),
+        [...observedIds].filter(
+          (id) => keepObserved && canvases.has(id) && !unreadable(id),
+        ),
       );
+      keepObserved = true;
       const byReadable = [...canvases.keys()].sort(
         (a, b) => +unreadable(a) - +unreadable(b),
       );
@@ -350,7 +358,7 @@ export class CanvasManager {
       }
       observedIds.forEach((id) => {
         if (ids.has(id)) return;
-        inFlight.delete(id);
+        if (inFlight.has(id)) stale.add(id);
         if (worker) worker.postMessage({ kind: 'forget', id });
         else encoder?.forget(id);
       });
