@@ -752,4 +752,160 @@ describe('record canvas first frame', () => {
     expect(reads).not.toContain('masked');
     expect(sampled.filter((id) => shadowIds.includes(id))).toEqual([]);
   });
+
+  const slottedCanvases = (options: object) =>
+    page.evaluate(async (options) => {
+      const reads: string[] = [];
+      const proto = CanvasRenderingContext2D.prototype as any;
+      const { drawImage } = proto;
+      proto.drawImage = function (this: any, source: any, ...rest: any[]) {
+        if (source.isConnected && source.id) reads.push(source.id);
+        return drawImage.call(this, source, ...rest);
+      };
+      const bitmap = window.createImageBitmap;
+      window.createImageBitmap = ((source: any) => {
+        reads.push(`frame:${source.id}`);
+        return bitmap(source);
+      }) as typeof createImageBitmap;
+      Object.defineProperty(Element.prototype, 'assignedSlot', {
+        get: () => null,
+      });
+      const body = document.body;
+      const host = (parent: Node, html: string, mode = 'open') => {
+        const el = parent.appendChild(document.createElement('div'));
+        el.attachShadow({ mode: mode as ShadowRootMode }).innerHTML = html;
+        return el;
+      };
+      const add = (parent: Node, id: string, slot = '') => {
+        const canvas = document.createElement('canvas');
+        Object.assign(canvas, { id, className: id, slot });
+        canvas.getContext('2d')!.fillRect(0, 0, 10, 10);
+        return parent.appendChild(canvas);
+      };
+      const masked = '<div class="mask"><slot></slot></div>';
+      add(body, 'plain');
+      add(host(body, '<slot></slot>'), 'slottedPlain');
+      add(host(body, masked), 'defaultSlot');
+      add(
+        host(body, masked).appendChild(document.createElement('div')),
+        'slottedWrapper',
+      );
+      const manual = body.appendChild(document.createElement('div'));
+      manual.attachShadow({
+        mode: 'open',
+        slotAssignment: 'manual',
+      } as ShadowRootInit).innerHTML = masked;
+      manual.shadowRoot!.querySelector('slot')!.assign(add(manual, 'assigned'));
+      const unmasked = host(body, masked);
+      add(unmasked, 'unmasked');
+      const named = host(
+        body,
+        '<div class="mask"><slot name="a"></slot></div><slot></slot>',
+      );
+      add(named, 'namedSlot', 'a');
+      add(named, 'defaultBesideNamed');
+      add(host(body, '<slot class="mask"></slot>'), 'maskedSlot');
+      add(
+        host(body, '<div class="rr-block"><slot></slot></div>'),
+        'blockClass',
+      );
+      const outer = host(body, '<div><slot></slot></div>');
+      const inner = outer.shadowRoot!.firstElementChild!;
+      inner.attachShadow({ mode: 'open' }).innerHTML =
+        '<p class="mask"><slot></slot></p>';
+      add(outer, 'nestedSlot');
+      const inShadow = host(body, '').shadowRoot!.appendChild(
+        document.createElement('div'),
+      );
+      inShadow.attachShadow({ mode: 'open' }).innerHTML = masked;
+      add(inShadow, 'inShadow');
+      add(host(body, masked, 'closed'), 'closedSlot');
+      const moving = host(
+        body,
+        '<slot name="open"></slot><div class="mask"><slot name="hidden"></slot></div>',
+      );
+      const reassigned = add(moving, 'reassigned', 'open');
+      const released = add(moving, 'released', 'hidden');
+      performance.now = () => 0;
+      const { record } = (window as any).rrweb;
+      record({
+        emit: (window as any).emit,
+        recordCanvas: true,
+        sampling: { canvas: 4 },
+        dataURLOptions: { type: 'image/webp', quality: 0.4, maxDimension: 480 },
+        ...options,
+      });
+      await new Promise((r) => setTimeout(r, 800));
+      add(host(body, masked), 'addedSlotted');
+      reassigned.slot = 'hidden';
+      released.slot = 'open';
+      unmasked.shadowRoot!.firstElementChild!.className = '';
+      reads.push('moved');
+      await new Promise((r) => setTimeout(r, 800));
+      return reads;
+    }, options);
+
+  const slottedPictured = [
+    'plain',
+    'slottedPlain',
+    'defaultBesideNamed',
+    'closedSlot',
+    'reassigned',
+  ];
+
+  it('never reads a canvas slotted into masked or blocked shadow content', async () => {
+    const reads = await slottedCanvases({
+      blockSelector: '.ignore,canvas:is(.mask),:is(.mask) canvas',
+      canvasOptions: { maxCanvases: 20 },
+    });
+    const canvases = canvasesById();
+    for (const id of [
+      'defaultSlot',
+      'slottedWrapper',
+      'assigned',
+      'unmasked',
+      'released',
+      'namedSlot',
+      'maskedSlot',
+      'blockClass',
+      'nestedSlot',
+      'inShadow',
+      'addedSlotted',
+    ]) {
+      expect(canvases[id]).toEqual({
+        class: id,
+        rr_width: expect.any(String),
+        rr_height: expect.any(String),
+      });
+    }
+    for (const id of slottedPictured)
+      expect(canvases[id].rr_dataURL).toEqual(expect.any(String));
+    const firstReads = reads.filter((id) => !id.startsWith('frame:'));
+    expect(firstReads.slice(0, -1).sort()).toEqual([...slottedPictured].sort());
+    const frames = (from: number, to = reads.length) =>
+      new Set(reads.slice(from, to).filter((id) => id.startsWith('frame:')));
+    const moved = reads.indexOf('moved');
+    expect(frames(0, moved)).toEqual(
+      new Set(slottedPictured.map((id) => `frame:${id}`)),
+    );
+    expect(frames(moved)).toEqual(
+      new Set(
+        [
+          ...slottedPictured.filter((id) => id !== 'reassigned'),
+          'released',
+          'unmasked',
+        ].map((id) => `frame:${id}`),
+      ),
+    );
+  });
+
+  it('keeps slotted canvases without a block selector, still blocking by block class', async () => {
+    const reads = await slottedCanvases({});
+    const canvases = canvasesById();
+    for (const id of ['defaultSlot', 'namedSlot', 'nestedSlot', 'inShadow'])
+      expect(canvases[id].rr_dataURL).toEqual(expect.any(String));
+    expect(canvases.blockClass.rr_dataURL).toBeUndefined();
+    expect(reads).not.toContain('frame:blockClass');
+    expect(reads).toContain('frame:plain');
+  });
 });

@@ -252,21 +252,26 @@ export function _isBlockedElement(
 
 const inertDocuments: Record<string, Document | null> = {};
 
-function isCanvasBlockedInShadow(
+export function isCanvasBlockedInShadow(
   canvas: HTMLElement,
   blockClass: string | RegExp,
   blockSelector: string | null,
 ): boolean {
-  if (!isShadowRoot(dom.getRootNode(canvas))) return false;
   const chain: Element[] = [];
+  let crossed = false;
   for (let el: Element | null = canvas; el; ) {
-    if (_isBlockedElement(el as HTMLElement, blockClass, blockSelector))
-      return true;
     chain.push(el);
     const parent = dom.parentNode(el);
-    el =
-      parent && isShadowRoot(parent) ? dom.host(parent) : dom.parentElement(el);
+    const next: Element | null =
+      dom.assignedSlot(el) ||
+      (parent && isShadowRoot(parent) ? dom.host(parent) : null);
+    if (next) crossed = true;
+    el = next || dom.parentElement(el);
   }
+  if (!crossed) return false;
+  for (const el of chain)
+    if (_isBlockedElement(el as HTMLElement, blockClass, blockSelector))
+      return true;
   if (!blockSelector) return false;
   try {
     const mode = canvas.ownerDocument.compatMode;
