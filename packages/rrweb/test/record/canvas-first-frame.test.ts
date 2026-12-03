@@ -622,4 +622,134 @@ describe('record canvas first frame', () => {
     expect(canvases.plainInFrame.rr_dataURL).toEqual(expect.any(String));
     expect(reads).toContain('plainInFrame');
   });
+
+  const shadowAndLight = `
+    const shadow = (parent = document.body, className = '') => {
+      const host = parent.appendChild(document.createElement('div'));
+      host.className = className;
+      return host.attachShadow({ mode: 'open' });
+    };
+    const root = shadow();
+    for (let i = 0; i < 2; i++) add('s' + i, root);
+    add('s2', root.appendChild(document.createElement('div')));
+    Object.assign(add('emptyShadow', root), { width: 0 });
+    add('nested', shadow(shadow()));
+    add('masked', shadow(shadow(), 'mask'));
+    for (let i = 0; i < 8; i++) add('c' + i);
+    add('after', shadow());`;
+  const shadowIds = ['s0', 's1', 's2', 'nested', 'after'];
+
+  for (const options of [firstFrame, { sampling: { canvas: 20 } }]) {
+    it(`gives no first-picture slots to shadow canvases when light canvases fill maxCanvases (${JSON.stringify(
+      options,
+    )})`, async () => {
+      const { reads, sampled, snapshots } = await recordCanvases(
+        {
+          blockSelector: '.mask canvas',
+          ...options,
+          canvasOptions: { maxCanvases: 5 },
+        },
+        shadowAndLight,
+        `await wait();
+         window.rrweb.record.takeFullSnapshot();
+         await wait();
+         add('lateShadow', document.querySelector('div').shadowRoot);
+         await wait();
+         await wait();`,
+      );
+      const [first, checkout, late] = snapshots;
+      for (const snapshot of [first, checkout]) {
+        expect(pictured(snapshot)).toEqual(ids(0, 5));
+        expect(limited(snapshot)).toEqual([
+          's0',
+          's1',
+          's2',
+          'nested',
+          ...ids(5, 8),
+          'after',
+        ]);
+        expect(snapshot.find((c) => c.id === 'emptyShadow')).toEqual({
+          id: 'emptyShadow',
+          width: '0',
+        });
+      }
+      expect(limited(late)).toEqual(['lateShadow']);
+      expect([...new Set([...reads, ...sampled])].sort()).toEqual(
+        options === firstFrame ? ids(0, 5) : [...ids(0, 5), 'emptyShadow'],
+      );
+    });
+  }
+
+  const shadowFirst = (shadows: number, lights: number) => `
+    const root = document.body
+      .appendChild(document.createElement('div'))
+      .attachShadow({ mode: 'open' });
+    for (let i = 0; i < ${shadows}; i++)
+      add('s' + i, root.appendChild(document.createElement('div')));
+    for (let i = 0; i < ${lights}; i++) add('c' + i);`;
+
+  it('pictures a lone shadow canvas with maxCanvases', async () => {
+    const { reads, snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      shadowFirst(1, 0),
+      'await wait();',
+    );
+    expect(pictured(snapshots[0])).toEqual(['s0']);
+    expect(limited(snapshots[0])).toEqual([]);
+    expect(reads).toContain('s0');
+  });
+
+  it('does not count blocked light canvases against shadow first pictures', async () => {
+    const { reads, sampled, snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      `${shadowFirst(1, 0)}
+       for (let i = 0; i < 3; i++) add('b' + i).className = 'rr-block';
+       const blocked = document.body.appendChild(document.createElement('div'));
+       blocked.className = 'rr-block';
+       for (let i = 3; i < 5; i++) add('b' + i, blocked);`,
+      'await wait();',
+    );
+    expect(pictured(snapshots[0])).toEqual(['s0']);
+    expect(limited(snapshots[0])).toEqual([]);
+    expect([...new Set([...reads, ...sampled])]).toEqual(['s0']);
+  });
+
+  it('gives shadow canvases the first-picture slots light canvases leave free', async () => {
+    const { reads, sampled, snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      `${shadowFirst(3, 3)}
+       Object.assign(add('empty'), { width: 0 });`,
+      `await wait();
+       window.rrweb.record.takeFullSnapshot();
+       await wait();`,
+    );
+    for (const snapshot of snapshots) {
+      expect(pictured(snapshot)).toEqual(['s0', 's1', ...ids(0, 3)]);
+      expect(limited(snapshot)).toEqual(['s2']);
+    }
+    expect([...new Set([...reads, ...sampled])].sort()).toEqual([
+      ...ids(0, 3),
+      's0',
+      's1',
+    ]);
+  });
+
+  it('keeps first pictures of shadow canvases without maxCanvases', async () => {
+    const { reads, sampled, snapshots } = await recordCanvases(
+      { ...firstFrame, blockSelector: '.mask canvas' },
+      shadowAndLight,
+      'await wait();',
+    );
+    expect(pictured(snapshots[0])).toEqual([
+      's0',
+      's1',
+      's2',
+      'nested',
+      ...ids(0, 8),
+      'after',
+    ]);
+    expect(limited(snapshots[0])).toEqual([]);
+    expect(reads).not.toContain('masked');
+    expect(sampled.filter((id) => shadowIds.includes(id))).toEqual([]);
+  });
 });

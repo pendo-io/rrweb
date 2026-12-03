@@ -1566,7 +1566,12 @@ function snapshot(
         }
       : maskAllInputs;
   const slimDOMOptions = slimDOMDefaults(slimDOM);
-  resetFirstFrameSlots(maxCanvases);
+  resetFirstFrameSlots(maxCanvases, n, (canvas) => {
+    for (let el: Element | null = canvas; el; el = dom.parentElement(el))
+      if (_isBlockedElement(el as HTMLElement, blockClass, blockSelector))
+        return true;
+    return false;
+  });
 
   const serializeOptions = {
     doc: n,
