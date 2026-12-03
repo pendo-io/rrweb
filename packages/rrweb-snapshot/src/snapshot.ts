@@ -33,7 +33,13 @@ import {
   markCssSplits,
 } from './snapshot-utils';
 import dom from '@rrweb/utils';
-import { canvasFirstFrame } from './canvas-first-frame';
+import {
+  canvasFirstFrame,
+  closeFirstFrameSlots,
+  releaseFirstFrameSlot,
+  resetFirstFrameSlots,
+  takeFirstFrameSlot,
+} from './canvas-first-frame';
 
 let _id = 1;
 const tagNameRegex = new RegExp('[^a-z0-9-_:]');
@@ -808,7 +814,9 @@ function serializeElementNode(
   // canvas image data
   if (tagName === 'canvas' && recordCanvas && !needBlock) {
     try {
-      if ((dataURLOptions.maxDimension ?? 0) > 0) {
+      if (!takeFirstFrameSlot(n as HTMLCanvasElement)) {
+        attributes.rr_canvasStatus = 'limit';
+      } else if ((dataURLOptions.maxDimension ?? 0) > 0) {
         Object.assign(
           attributes,
           canvasFirstFrame(n as HTMLCanvasElement, dataURLOptions),
@@ -843,7 +851,7 @@ function serializeElementNode(
         }
       }
     } catch {
-      //
+      releaseFirstFrameSlot(n as HTMLCanvasElement);
     }
   }
   // save image offline
@@ -1461,6 +1469,7 @@ function snapshot(
     ) => unknown;
     stylesheetLoadTimeout?: number;
     keepIframeSrcFn?: KeepIframeSrcFn;
+    maxCanvases?: number;
   },
 ): serializedNodeWithId | null {
   const {
@@ -1485,6 +1494,7 @@ function snapshot(
     onStylesheetLoad,
     stylesheetLoadTimeout,
     keepIframeSrcFn = () => false,
+    maxCanvases,
   } = options || {};
   const maskInputOptions: MaskInputOptions =
     maskAllInputs === true
@@ -1512,8 +1522,9 @@ function snapshot(
         }
       : maskAllInputs;
   const slimDOMOptions = slimDOMDefaults(slimDOM);
+  resetFirstFrameSlots(maxCanvases);
 
-  return serializeNodeWithId(n, {
+  const serializeOptions = {
     doc: n,
     mirror,
     blockClass,
@@ -1538,7 +1549,12 @@ function snapshot(
     stylesheetLoadTimeout,
     keepIframeSrcFn,
     newlyAddedElement: false,
-  });
+  };
+  try {
+    return serializeNodeWithId(n, serializeOptions);
+  } finally {
+    closeFirstFrameSlots();
+  }
 }
 
 export function visitSnapshot(

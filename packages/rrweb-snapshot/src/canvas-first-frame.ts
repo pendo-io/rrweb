@@ -5,6 +5,8 @@ import { is2DCanvasBlank } from './snapshot-utils';
 const FIRST_FRAME_BUDGET_MS = 30;
 let firstFrameWindowStart = 0;
 let firstFrameSpentMs = 0;
+// Set by snapshot(); canvases serialized after it (mutations, iframes) get none.
+let firstFrameSlots = Infinity;
 
 type Method = ((...args: unknown[]) => unknown) & {
   __rrweb_original__?: (...args: unknown[]) => unknown;
@@ -13,6 +15,23 @@ type Method = ((...args: unknown[]) => unknown) & {
 function callUnpatched<T>(target: T, key: keyof T, ...args: unknown[]) {
   const fn = target[key] as Method;
   return (fn.__rrweb_original__ ?? fn).apply(target, args);
+}
+
+export function resetFirstFrameSlots(maxCanvases = 0) {
+  firstFrameSlots =
+    Number.isInteger(maxCanvases) && maxCanvases > 0 ? maxCanvases : Infinity;
+}
+
+export function closeFirstFrameSlots() {
+  if (firstFrameSlots !== Infinity) firstFrameSlots = 0;
+}
+
+export function takeFirstFrameSlot({ width, height }: HTMLCanvasElement) {
+  return !width || !height || firstFrameSlots-- > 0;
+}
+
+export function releaseFirstFrameSlot({ width, height }: HTMLCanvasElement) {
+  if (width && height) firstFrameSlots++;
 }
 
 export function canvasFirstFrame(
@@ -48,9 +67,12 @@ export function canvasFirstFrame(
     if (!is2DCanvasBlank(scratch)) {
       return { rr_dataURL: scratch.toDataURL(type, quality) };
     }
-    return unreadableWebGL ? { rr_canvasStatus: 'webgl-blank' } : {};
+    if (!unreadableWebGL) return {};
+    firstFrameSlots++;
+    return { rr_canvasStatus: 'webgl-blank' };
   } catch (e) {
     if ((e as Error)?.name !== 'SecurityError') return {};
+    firstFrameSlots++;
     return { rr_canvasStatus: 'tainted' };
   } finally {
     firstFrameSpentMs += performance.now() - start;

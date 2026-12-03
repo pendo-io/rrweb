@@ -387,6 +387,22 @@ describe('CanvasManager FPS observer', () => {
     ]);
   });
 
+  it('ignores a late reply for a canvas dropped at a full snapshot', async () => {
+    const [first, second] = Array.from({ length: 3 }, () => addCanvas());
+    start({ maxCanvases: 2 });
+    await tick(1000);
+    document.body.appendChild(first);
+    manager.onFullSnapshot();
+    reply({ id: 2, width: 100, height: 50, ...FRAME });
+    await tick(1500);
+    second.remove();
+    await tick(2000);
+    reply({ id: 1, width: 100, height: 50, ...FRAME });
+    expect(encodedIds()).toEqual([1, 2, 2, 3]);
+    expect(sent()).toEqual(['3 limit', '1 limit']);
+    expect(mutationCb).not.toHaveBeenCalled();
+  });
+
   it('gives a removed canvas slot to a canvas left out', async () => {
     const [first] = Array.from({ length: 3 }, () => addCanvas());
     start({ maxCanvases: 2 });
@@ -480,6 +496,7 @@ describe('CanvasManager FPS observer', () => {
     manager.onFullSnapshot();
     await tick(3500);
     reply({ status: 'error', reason: 'tainted' });
+    manager.onFullSnapshot();
     await tick(4000);
     reply({ width: 100, height: 50, ...FRAME });
     expect(statuses().slice(1)).toEqual([
@@ -503,8 +520,9 @@ describe('CanvasManager FPS observer', () => {
   it('never draws blank replies and keeps unreadable WebGL until the next full snapshot', async () => {
     webgl(addCanvas(), false);
     start();
+    let t = 1000;
     for (const status of ['blank', 'blank', 'frame', 'blank', 'blank']) {
-      await tick(1000);
+      await tick((t += 500));
       reply({ width: 100, height: 50, ...FRAME, status });
     }
     expect(worker.postMessage).toHaveBeenCalledWith(

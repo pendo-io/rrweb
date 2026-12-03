@@ -395,6 +395,10 @@ function record<T = eventWithTime>(
       slimDOM: slimDOMOptions,
       dataURLOptions,
       recordCanvas: recordCanvas && !canvasManager.stopped,
+      maxCanvases:
+        typeof sampling.canvas === 'number'
+          ? canvasOptions.maxCanvases
+          : undefined,
       inlineImages,
       onSerialize: (n) => {
         if (isSerializedIframe(n, mirror)) {

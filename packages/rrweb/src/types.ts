@@ -50,7 +50,7 @@ export type CanvasOptions = {
   initialSnapshotDelayMs?: number;
   /** Force `preserveDrawingBuffer: true` on WebGL contexts created after record starts. Default true. */
   forcePreserveDrawingBuffer?: boolean;
-  /** Most canvases sampled per page; canvases already sampled keep their slot. Default 5. */
+  /** Most canvases sampled per page; canvases already sampled keep their slot until the next full snapshot. Default 5. Only when set, full snapshots also take at most this many first pictures. */
   maxCanvases?: number;
 };
 

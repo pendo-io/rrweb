@@ -27,7 +27,7 @@ export interface ICanvas extends HTMLCanvasElement {
 
 export type CanvasFirstFrameAttributes = {
   rr_dataURL?: string;
-  rr_canvasStatus?: 'webgl-blank' | 'tainted' | 'deferred';
+  rr_canvasStatus?: 'webgl-blank' | 'tainted' | 'deferred' | 'limit';
 };
 
 export type idNodeMap = Map<number, Node>;

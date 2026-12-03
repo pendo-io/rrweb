@@ -366,4 +366,33 @@ describe('jsdom snapshot', () => {
       type: 0,
     });
   });
+
+  it('closes first-frame slots when the full snapshot throws', () => {
+    const doc = render(`<!DOCTYPE html><canvas></canvas>`);
+    expect(() =>
+      snapshot(doc, {
+        maxCanvases: 5,
+        onSerialize: () => {
+          throw new Error('boom');
+        },
+      }),
+    ).toThrow('boom');
+    const sn = serializeNodeWithId(doc.createElement('canvas'), {
+      doc,
+      mirror: new Mirror(),
+      blockClass: 'blockblock',
+      blockSelector: null,
+      hideSelector: null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      slimDOMOptions: {},
+      recordCanvas: true,
+      dataURLOptions: { maxDimension: 480 },
+    });
+    expect((sn as elementNode).attributes.rr_canvasStatus).toBe('limit');
+  });
 });
