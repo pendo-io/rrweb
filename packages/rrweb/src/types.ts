@@ -42,7 +42,7 @@ import type {
 import type ProcessedNodeManager from './record/processed-node-manager';
 
 export type CanvasOptions = {
-  /** Creates the frame encoder worker. Default: the built-in inline worker. Throws or returns no `postMessage`: main-thread fallback. A `frame` reply must echo the request's `id`, `width` and `height`, with `type` `image/webp`, `image/jpeg` or `image/png` and string `base64`, or it is dropped. */
+  /** Creates the frame encoder worker. Default: the built-in inline worker. Throws or returns no `postMessage`: main-thread fallback. A `frame` reply must echo the request's `id`, `width` and `height`, with `type` `image/webp`, `image/jpeg` or `image/png` and string `base64`, or it is dropped. Replies should echo `seq`. A request with no reply in 5 s times out and the worker gets `forget`; timeouts in 3 sampling rounds in a row switch recording to the main thread. */
   workerFactory?: () => Worker;
   /** Highest fps on the main-thread fallback. Default 1. */
   fallbackMaxFps?: number;
@@ -52,6 +52,8 @@ export type CanvasOptions = {
   forcePreserveDrawingBuffer?: boolean;
   /** Most canvases sampled per page; canvases already sampled keep their slot until the next full snapshot. Default 5. Only when set, full snapshots also take at most this many first pictures. */
   maxCanvases?: number;
+  /** Drops a frame whose `base64` string is longer than this many characters (about 4/3 of the image bytes, not counting the event around it). Reported once as `encode-error` until the next full snapshot. Default: no limit. */
+  maxFrameBytes?: number;
 };
 
 export type recordOptions<T> = {
