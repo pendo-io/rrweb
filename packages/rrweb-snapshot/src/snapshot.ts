@@ -250,6 +250,46 @@ export function _isBlockedElement(
   return false;
 }
 
+const inertDocuments: Record<string, Document | null> = {};
+
+function isCanvasBlockedInShadow(
+  canvas: HTMLElement,
+  blockClass: string | RegExp,
+  blockSelector: string | null,
+): boolean {
+  if (!isShadowRoot(dom.getRootNode(canvas))) return false;
+  const chain: Element[] = [];
+  for (let el: Element | null = canvas; el; ) {
+    if (_isBlockedElement(el as HTMLElement, blockClass, blockSelector))
+      return true;
+    chain.push(el);
+    const parent = dom.parentNode(el);
+    el =
+      parent && isShadowRoot(parent) ? dom.host(parent) : dom.parentElement(el);
+  }
+  if (!blockSelector) return false;
+  try {
+    const mode = canvas.ownerDocument.compatMode;
+    if (!(mode in inertDocuments)) {
+      inertDocuments[mode] = null;
+      inertDocuments[mode] =
+        mode === 'BackCompat'
+          ? new DOMParser().parseFromString('', 'text/html')
+          : document.implementation.createHTMLDocument('');
+    }
+    const inert = inertDocuments[mode];
+    if (!inert) return true;
+    const copy = chain.reduceRight<Element | null>((parent, el) => {
+      const node = inert.importNode(el, false);
+      parent?.appendChild(node);
+      return node;
+    }, null);
+    return !!copy?.matches(blockSelector);
+  } catch {
+    return true;
+  }
+}
+
 export function classMatchesRegex(
   node: Node | null,
   regex: RegExp,
@@ -724,7 +764,11 @@ function serializeElementNode(
     rootId,
     needsMask,
   } = options;
-  const needBlock = _isBlockedElement(n, blockClass, blockSelector);
+  const needBlock =
+    _isBlockedElement(n, blockClass, blockSelector) ||
+    (recordCanvas &&
+      n.localName === 'canvas' &&
+      isCanvasBlockedInShadow(n, blockClass, blockSelector));
   const needHide =
     needBlock && hideSelector ? _isBlockedElement(n, '', hideSelector) : false;
   const tagName = getValidTagName(n);
