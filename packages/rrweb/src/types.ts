@@ -42,7 +42,7 @@ import type {
 import type ProcessedNodeManager from './record/processed-node-manager';
 
 export type CanvasOptions = {
-  /** Creates the frame encoder worker. Default: the built-in inline worker. Throws or returns no `postMessage`: main-thread fallback. */
+  /** Creates the frame encoder worker. Default: the built-in inline worker. Throws or returns no `postMessage`: main-thread fallback. A `frame` reply must echo the request's `id`, `width` and `height`, with `type` `image/webp`, `image/jpeg` or `image/png` and string `base64`, or it is dropped. */
   workerFactory?: () => Worker;
   /** Highest fps on the main-thread fallback. Default 1. */
   fallbackMaxFps?: number;
