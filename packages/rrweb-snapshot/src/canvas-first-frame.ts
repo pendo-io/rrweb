@@ -1,12 +1,14 @@
 import type { CanvasFirstFrameAttributes, ICanvas } from './types';
 import type { DataURLOptions } from '@rrweb/types';
-import { is2DCanvasBlank } from './snapshot-utils';
+import dom from '@rrweb/utils';
+import { is2DCanvasBlank, isShadowRoot } from './snapshot-utils';
 
 const FIRST_FRAME_BUDGET_MS = 30;
 let firstFrameWindowStart = 0;
 let firstFrameSpentMs = 0;
 // Set by snapshot(); canvases serialized after it (mutations, iframes) get none.
 let firstFrameSlots = Infinity;
+let shadowFirstFrameSlots = Infinity;
 
 type Method = ((...args: unknown[]) => unknown) & {
   __rrweb_original__?: (...args: unknown[]) => unknown;
@@ -17,17 +19,31 @@ function callUnpatched<T>(target: T, key: keyof T, ...args: unknown[]) {
   return (fn.__rrweb_original__ ?? fn).apply(target, args);
 }
 
-export function resetFirstFrameSlots(maxCanvases = 0) {
+export function resetFirstFrameSlots(
+  maxCanvases = 0,
+  doc?: Document,
+  isBlocked?: (canvas: HTMLCanvasElement) => boolean,
+) {
   firstFrameSlots =
     Number.isInteger(maxCanvases) && maxCanvases > 0 ? maxCanvases : Infinity;
+  shadowFirstFrameSlots = firstFrameSlots;
+  if (firstFrameSlots === Infinity) return;
+  doc?.querySelectorAll('canvas').forEach((canvas) => {
+    if (canvas.width && canvas.height && !isBlocked?.(canvas))
+      shadowFirstFrameSlots--;
+  });
 }
 
 export function closeFirstFrameSlots() {
   if (firstFrameSlots !== Infinity) firstFrameSlots = 0;
 }
 
-export function takeFirstFrameSlot({ width, height }: HTMLCanvasElement) {
-  return !width || !height || firstFrameSlots-- > 0;
+export function takeFirstFrameSlot(canvas: HTMLCanvasElement) {
+  const { width, height } = canvas;
+  if (!width || !height || firstFrameSlots === Infinity) return true;
+  if (isShadowRoot(dom.getRootNode(canvas)) && shadowFirstFrameSlots-- <= 0)
+    return false;
+  return firstFrameSlots-- > 0;
 }
 
 export function releaseFirstFrameSlot({ width, height }: HTMLCanvasElement) {
