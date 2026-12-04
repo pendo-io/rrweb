@@ -1,4 +1,4 @@
-import { isCanvasBlockedInShadow } from 'rrweb-snapshot';
+import { isCanvasBlockedInShadow, isCanvasMasked } from 'rrweb-snapshot';
 import type { ICanvas, Mirror } from 'rrweb-snapshot';
 import type {
   blockClass,
@@ -45,6 +45,7 @@ export class CanvasManager {
   private frozen = false;
   private locked = false;
   public stopped = false;
+  public readonly maskSelector: string | null;
 
   public stop() {
     this.stopped = true;
@@ -99,6 +100,14 @@ export class CanvasManager {
     } = options;
     this.mutationCb = options.mutationCb;
     this.mirror = options.mirror;
+    this.maskSelector = canvasOptions.maskSelector || null;
+    try {
+      if (this.maskSelector)
+        win.document.createElement('a').closest(this.maskSelector);
+    } catch {
+      console.warn('Invalid canvasOptions.maskSelector, no canvas is read');
+      this.maskSelector = '*';
+    }
 
     if (recordCanvas && sampling === 'all')
       this.initCanvasMutationObserver(win, blockClass, blockSelector);
@@ -114,6 +123,7 @@ export class CanvasManager {
     target,
     mutation,
   ) => {
+    if (isCanvasMasked(target, this.maskSelector)) return;
     const newFrame =
       this.rafStamps.invokeId &&
       this.rafStamps.latestId !== this.rafStamps.invokeId;
@@ -313,7 +323,8 @@ export class CanvasManager {
       win.document.querySelectorAll('canvas').forEach((canvas) => {
         if (
           !isBlocked(canvas, blockClass, blockSelector, true) &&
-          !isCanvasBlockedInShadow(canvas, blockClass, blockSelector)
+          !isCanvasBlockedInShadow(canvas, blockClass, blockSelector) &&
+          !isCanvasMasked(canvas, this.maskSelector)
         ) {
           matchedCanvas.push(canvas);
         }
@@ -513,6 +524,10 @@ export class CanvasManager {
 
     const valuesWithType = this.pendingCanvasMutations.get(canvas);
     if (!valuesWithType || id === -1) return;
+    if (isCanvasMasked(canvas, this.maskSelector)) {
+      this.pendingCanvasMutations.delete(canvas);
+      return;
+    }
 
     const values = valuesWithType.map((value) => {
       const { type, ...rest } = value;

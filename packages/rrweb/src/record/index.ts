@@ -395,6 +395,7 @@ function record<T = eventWithTime>(
       slimDOM: slimDOMOptions,
       dataURLOptions,
       recordCanvas: recordCanvas && !canvasManager.stopped,
+      canvasMaskSelector: canvasManager.maskSelector,
       maxCanvases:
         typeof sampling.canvas === 'number'
           ? canvasOptions.maxCanvases
@@ -699,5 +700,7 @@ record.stopCanvas = () => {
 };
 
 record.mirror = mirror;
+
+record.supportsCanvasMaskSelector = true;
 
 export default record;

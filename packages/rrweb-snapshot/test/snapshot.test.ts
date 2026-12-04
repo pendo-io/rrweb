@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import snapshot, {
   _isBlockedElement,
   ignoreAttribute,
+  isCanvasMasked,
   serializeNodeWithId,
 } from '../src/snapshot';
 import { elementNode, serializedNodeWithId } from '@rrweb/types';
@@ -394,5 +395,52 @@ describe('jsdom snapshot', () => {
       dataURLOptions: { maxDimension: 480 },
     });
     expect((sn as elementNode).attributes.rr_canvasStatus).toBe('limit');
+  });
+});
+
+describe('isCanvasMasked', () => {
+  const setup = () => {
+    document.body.innerHTML = `<div class="list"><span></span><div id="second"></div></div><b class="label"></b><canvas id="sibling"></canvas><canvas id="plain"></canvas>`;
+    const root = document
+      .getElementById('second')!
+      .attachShadow({ mode: 'open' });
+    root.innerHTML =
+      '<i class="label"></i><canvas id="shadowSibling"></canvas><div><canvas id="deep"></canvas></div>';
+    return root;
+  };
+
+  it('matches the canvas or its real ancestors, across shadow roots', () => {
+    const root = setup();
+    const byId = (id: string) =>
+      (document.getElementById(id) ?? root.getElementById(id))!;
+    const masked = (id: string, selector: string | null) =>
+      isCanvasMasked(byId(id), selector);
+    expect(masked('plain', '#plain')).toBe(true);
+    expect(masked('sibling', '.label + canvas')).toBe(true);
+    expect(masked('plain', '.label + canvas')).toBe(false);
+    expect(masked('shadowSibling', '.label + canvas')).toBe(true);
+    expect(masked('deep', '.list > :nth-child(2)')).toBe(true);
+    expect(masked('deep', '.list > :nth-child(1)')).toBe(false);
+    expect(masked('deep', '.list div canvas')).toBe(false);
+    expect(masked('plain', '.list')).toBe(false);
+  });
+
+  it('follows the slot a light canvas is rendered in', () => {
+    document.body.innerHTML =
+      '<div id="host"><canvas id="slotted"></canvas></div>';
+    const host = document.getElementById('host')!;
+    host.attachShadow({ mode: 'open' }).innerHTML =
+      '<div class="mask"><slot></slot></div>';
+    const canvas = document.getElementById('slotted')!;
+    expect(isCanvasMasked(canvas, '.mask')).toBe(true);
+    expect(isCanvasMasked(canvas, '.other')).toBe(false);
+  });
+
+  it('is off without a selector and fails closed on an invalid one', () => {
+    setup();
+    const canvas = document.getElementById('plain')!;
+    expect(isCanvasMasked(canvas, null)).toBe(false);
+    expect(isCanvasMasked(canvas, '')).toBe(false);
+    expect(isCanvasMasked(canvas, '!')).toBe(true);
   });
 });

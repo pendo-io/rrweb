@@ -54,6 +54,8 @@ export type CanvasOptions = {
   maxCanvases?: number;
   /** Drops a frame whose `base64` string is longer than this many characters (about 4/3 of the image bytes, not counting the event around it). Reported once as `encode-error` until the next full snapshot. Default: no limit. */
   maxFrameBytes?: number;
+  /** Canvases matching this selector, or rendered inside a match, are recorded as elements without pictures, frames or their own draw commands. Invalid: no canvas is read. */
+  maskSelector?: string;
 };
 
 export type recordOptions<T> = {

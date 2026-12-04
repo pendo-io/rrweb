@@ -295,6 +295,29 @@ export function isCanvasBlockedInShadow(
   }
 }
 
+export function isCanvasMasked(
+  canvas: Element,
+  selector: string | null | undefined,
+): boolean {
+  if (!selector) return false;
+  try {
+    for (let el: Element | null = canvas; el; ) {
+      if (el.matches(selector)) return true;
+      const parent = dom.parentNode(el);
+      el =
+        dom.assignedSlot(el) ||
+        (parent && isShadowRoot(parent)
+          ? dom.host(parent)
+          : dom.parentElement(el) ||
+            (parent as Document | null)?.defaultView?.frameElement ||
+            null);
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function classMatchesRegex(
   node: Node | null,
   regex: RegExp,
@@ -555,6 +578,7 @@ function serializeNode(
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
+    canvasMaskSelector?: string | null;
     keepIframeSrcFn: KeepIframeSrcFn;
     /**
      * `newlyAddedElement: true` skips scrollTop and scrollLeft check
@@ -577,6 +601,7 @@ function serializeNode(
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
+    canvasMaskSelector,
     keepIframeSrcFn,
     newlyAddedElement = false,
     cssCaptured = false,
@@ -617,6 +642,7 @@ function serializeNode(
         dataURLOptions,
         inlineImages,
         recordCanvas,
+        canvasMaskSelector,
         keepIframeSrcFn,
         newlyAddedElement,
         rootId,
@@ -744,6 +770,7 @@ function serializeElementNode(
     dataURLOptions?: DataURLOptions;
     inlineImages: boolean;
     recordCanvas: boolean;
+    canvasMaskSelector?: string | null;
     keepIframeSrcFn: KeepIframeSrcFn;
     /**
      * `newlyAddedElement: true` skips scrollTop and scrollLeft check
@@ -764,6 +791,7 @@ function serializeElementNode(
     dataURLOptions = {},
     inlineImages,
     recordCanvas,
+    canvasMaskSelector,
     keepIframeSrcFn,
     newlyAddedElement = false,
     rootId,
@@ -861,7 +889,12 @@ function serializeElementNode(
   }
 
   // canvas image data
-  if (tagName === 'canvas' && recordCanvas && !needBlock) {
+  if (
+    tagName === 'canvas' &&
+    recordCanvas &&
+    !needBlock &&
+    !isCanvasMasked(n, canvasMaskSelector)
+  ) {
     try {
       if (!takeFirstFrameSlot(n as HTMLCanvasElement)) {
         attributes.rr_canvasStatus = 'limit';
@@ -1169,6 +1202,7 @@ export function serializeNodeWithId(
     keepIframeSrcFn?: KeepIframeSrcFn;
     inlineImages?: boolean;
     recordCanvas?: boolean;
+    canvasMaskSelector?: string | null;
     preserveWhiteSpace?: boolean;
     onSerialize?: (n: Node) => unknown;
     onIframeLoad?: (
@@ -1201,6 +1235,7 @@ export function serializeNodeWithId(
     dataURLOptions = {},
     inlineImages = false,
     recordCanvas = false,
+    canvasMaskSelector = null,
     onSerialize,
     onIframeLoad,
     iframeLoadTimeout = 5000,
@@ -1238,6 +1273,7 @@ export function serializeNodeWithId(
     dataURLOptions,
     inlineImages,
     recordCanvas,
+    canvasMaskSelector,
     keepIframeSrcFn,
     newlyAddedElement,
     cssCaptured,
@@ -1314,6 +1350,7 @@ export function serializeNodeWithId(
       dataURLOptions,
       inlineImages,
       recordCanvas,
+      canvasMaskSelector,
       preserveWhiteSpace,
       onSerialize,
       onIframeLoad,
@@ -1392,6 +1429,7 @@ export function serializeNodeWithId(
             dataURLOptions,
             inlineImages,
             recordCanvas,
+            canvasMaskSelector,
             preserveWhiteSpace,
             onSerialize,
             onIframeLoad,
@@ -1464,6 +1502,7 @@ export function serializeNodeWithId(
             dataURLOptions,
             inlineImages,
             recordCanvas,
+            canvasMaskSelector,
             preserveWhiteSpace,
             onSerialize,
             onIframeLoad,
@@ -1505,6 +1544,7 @@ function snapshot(
     dataURLOptions?: DataURLOptions;
     inlineImages?: boolean;
     recordCanvas?: boolean;
+    canvasMaskSelector?: string | null;
     preserveWhiteSpace?: boolean;
     onSerialize?: (n: Node) => unknown;
     onIframeLoad?: (
@@ -1531,6 +1571,7 @@ function snapshot(
     inlineStylesheet = true,
     inlineImages = false,
     recordCanvas = false,
+    canvasMaskSelector = null,
     maskAllInputs = false,
     maskTextFn,
     maskInputFn,
@@ -1595,6 +1636,7 @@ function snapshot(
     dataURLOptions,
     inlineImages,
     recordCanvas,
+    canvasMaskSelector,
     preserveWhiteSpace,
     onSerialize,
     onIframeLoad,
