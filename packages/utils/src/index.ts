@@ -27,7 +27,7 @@ const testableAccessors = {
     'previousSibling',
   ] as const,
   ShadowRoot: ['host', 'styleSheets'] as const,
-  Element: ['shadowRoot'] as const,
+  Element: ['shadowRoot', 'assignedSlot'] as const,
   MutationObserver: [] as const,
   EventTarget: [] as const,
 } as const;
@@ -298,6 +298,10 @@ export function shadowRoot(n: Node): ShadowRoot | null {
   return getUntaintedAccessor('Element', n as Element, 'shadowRoot');
 }
 
+export function assignedSlot(n: Element): HTMLSlotElement | null {
+  return getUntaintedAccessor('Element', n, 'assignedSlot');
+}
+
 export function querySelector(n: Element, selectors: string): Element | null {
   return getUntaintedMethod('Element', n, 'querySelector')(selectors);
 }
@@ -433,6 +437,7 @@ export default {
   host,
   styleSheets,
   shadowRoot,
+  assignedSlot,
   querySelector,
   querySelectorAll,
   addEventListener,

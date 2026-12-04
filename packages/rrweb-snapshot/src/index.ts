@@ -12,6 +12,7 @@ import snapshot, {
   hasOpaqueSandbox,
   forgetDetachedSrcdocDocuments,
   stopSrcdocDocuments,
+  isCanvasBlockedInShadow,
 } from './snapshot';
 import rebuild, {
   buildNodeWithSN,
@@ -46,4 +47,5 @@ export {
   hasOpaqueSandbox,
   forgetDetachedSrcdocDocuments,
   stopSrcdocDocuments,
+  isCanvasBlockedInShadow,
 };

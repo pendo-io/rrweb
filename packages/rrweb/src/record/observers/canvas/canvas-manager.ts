@@ -1,3 +1,4 @@
+import { isCanvasBlockedInShadow } from 'rrweb-snapshot';
 import type { ICanvas, Mirror } from 'rrweb-snapshot';
 import type {
   blockClass,
@@ -310,7 +311,10 @@ export class CanvasManager {
     const getCanvas = (): HTMLCanvasElement[] => {
       const matchedCanvas: HTMLCanvasElement[] = [];
       win.document.querySelectorAll('canvas').forEach((canvas) => {
-        if (!isBlocked(canvas, blockClass, blockSelector, true)) {
+        if (
+          !isBlocked(canvas, blockClass, blockSelector, true) &&
+          !isCanvasBlockedInShadow(canvas, blockClass, blockSelector)
+        ) {
           matchedCanvas.push(canvas);
         }
       });
