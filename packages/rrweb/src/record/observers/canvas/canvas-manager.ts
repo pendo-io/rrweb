@@ -23,6 +23,8 @@ import { ALLOWED_TYPES, FrameEncoder } from '../../workers/frame-encoder';
 import type { CanvasOptions } from '../../../types';
 
 const DEFAULT_MAX_CANVASES = 5;
+const WORKER_TIMEOUT_MS = 5000;
+const MAX_WORKER_TIMEOUTS = 3;
 
 export type RafStamps = { latestId: number; invokeId: number | null };
 
@@ -141,7 +143,10 @@ export class CanvasManager {
       fallbackMaxFps = 1,
       forcePreserveDrawingBuffer = true,
       maxCanvases: max,
+      maxFrameBytes: maxBytes,
     } = canvasOptions;
+    const maxFrameBytes =
+      typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : Infinity;
     const maxCanvases =
       (Number.isInteger(max) || max === Infinity) && max! > 0
         ? max!
@@ -153,8 +158,16 @@ export class CanvasManager {
       forcePreserveDrawingBuffer,
     );
     const glTagger = initWebGLContextTagger(win);
-    const inFlight: Map<number, [number, number]> = new Map();
+    const inFlight: Map<number, [number, number, number]> = new Map();
+    let requests = 0;
+    const timeoutRounds: Set<number> = new Set();
+    const tooBig: Set<number> = new Set();
     let stale: Set<number> = new Set();
+    const timers: Map<number, ReturnType<typeof setTimeout>> = new Map();
+    const clearTimers = () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
     const statuses: Map<number, canvasStatusPayload['reason']> = new Map();
     let resend: Set<number> = new Set();
     let canvases: Map<number, HTMLCanvasElement> = new Map();
@@ -198,12 +211,15 @@ export class CanvasManager {
       return gl?.getContextAttributes()?.preserveDrawingBuffer === false;
     };
 
-    const onResponse = (data: CanvasWorkerResponse) => {
-      const { id, status, reason, base64, type, width, height } = (data ??
+    const onResponse = (data: CanvasWorkerResponse, isTimeout = false) => {
+      const { id, status, reason, base64, type, width, height, seq } = (data ??
         {}) as { id: number; type: string; [key: string]: unknown };
       const size = inFlight.get(id);
-      if (!size) return;
+      if (!size || (seq !== undefined && seq !== size[2])) return;
       inFlight.delete(id);
+      if (!isTimeout) timeoutRounds.clear();
+      clearTimeout(timers.get(id));
+      timers.delete(id);
       if (stale.delete(id) || !observedIds.has(id)) return;
       if (status === 'error')
         return report(id, reason === 'tainted' ? reason : 'encode-error');
@@ -217,6 +233,11 @@ export class CanvasManager {
         height !== size[1]
       )
         return report(id, 'encode-error');
+      if (base64.length > maxFrameBytes) {
+        if (!tooBig.has(id)) report(id, 'encode-error');
+        tooBig.add(id);
+        return;
+      }
       if (statuses.get(id) !== 'webgl-blank' || resend.has(id)) report(id);
 
       this.mutationCb({
@@ -257,6 +278,7 @@ export class CanvasManager {
       worker = undefined;
       inFlight.clear();
       stale.clear();
+      clearTimers();
       encoder = new FrameEncoder(win.document.createElement('canvas'));
       timeBetweenSnapshots =
         1000 / Math.min(fps, fallbackMaxFps > 0 ? fallbackMaxFps : 1);
@@ -277,6 +299,7 @@ export class CanvasManager {
     this.onFullSnapshotCb = () => {
       resend = new Set(statuses.keys());
       stale = new Set(inFlight.keys());
+      tooBig.clear();
       keepObserved = false;
       worker ? worker.postMessage({ kind: 'reset' }) : encoder?.reset();
     };
@@ -334,7 +357,9 @@ export class CanvasManager {
         const { width, height } = canvas;
         if (!width || !height || !canvas.isConnected || stopped) continue;
 
-        inFlight.set(id, [width, height]);
+        const seq = ++requests;
+        const round = lastSnapshotTime;
+        inFlight.set(id, [width, height, seq]);
         const skipBlank = isUnreadableWebGL(canvas);
         try {
           const bitmap = await createImageBitmap(canvas);
@@ -348,8 +373,21 @@ export class CanvasManager {
                 height,
                 dataURLOptions,
                 skipBlank,
+                seq,
               },
               [bitmap],
+            );
+            timers.set(
+              id,
+              setTimeout(() => {
+                worker?.postMessage({ kind: 'forget', id });
+                onResponse(
+                  { id, status: 'error', reason: 'encode-error', seq },
+                  true,
+                );
+                timeoutRounds.add(round);
+                if (timeoutRounds.size >= MAX_WORKER_TIMEOUTS) useMainThread();
+              }, WORKER_TIMEOUT_MS),
             );
             continue;
           }
@@ -402,6 +440,7 @@ export class CanvasManager {
       glTagger.reset();
       clearTimeout(startTimeout);
       cancelAnimationFrame(rafId);
+      clearTimers();
       worker?.terminate?.();
     };
   }

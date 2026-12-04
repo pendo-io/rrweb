@@ -599,6 +599,7 @@ export type ImageBitmapDataURLWorkerParams = {
   height: number;
   dataURLOptions: DataURLOptions;
   skipBlank?: boolean;
+  seq?: number;
 };
 
 export type CanvasWorkerRequest =
@@ -606,7 +607,7 @@ export type CanvasWorkerRequest =
   | { kind: 'forget'; id: number }
   | { kind: 'reset' };
 
-export type ImageBitmapDataURLWorkerResponse =
+export type ImageBitmapDataURLWorkerResponse = { seq?: number } & (
   | { id: number; status: 'unchanged' | 'blank' }
   | { id: number; status: 'error'; reason: 'tainted' | 'encode-error' }
   | {
@@ -616,7 +617,8 @@ export type ImageBitmapDataURLWorkerResponse =
       base64: string;
       width: number;
       height: number;
-    };
+    }
+);
 
 export type CanvasWorkerResponse = ImageBitmapDataURLWorkerResponse;
 

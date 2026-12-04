@@ -30,24 +30,26 @@ worker.onmessage = async function (e) {
   if (data.kind === 'forget') return encoder?.forget(id);
 
   const bitmap = data.bitmap as ImageBitmap | undefined;
+  const seq = data.seq as number | undefined;
   try {
     const isEncode = (data.kind ?? 'encode') === 'encode';
     if (!isEncode || typeof bitmap !== 'object') throw new TypeError();
     if (!encoder && 'OffscreenCanvas' in globalThis) {
       encoder = new FrameEncoder(new OffscreenCanvas(1, 1));
     }
-    worker.postMessage(
-      await encoder!.encode(
+    worker.postMessage({
+      ...(await encoder!.encode(
         id,
         bitmap,
         data.width as number,
         data.height as number,
         (data.dataURLOptions as DataURLOptions) || {},
         data.skipBlank === true,
-      ),
-    );
+      )),
+      seq,
+    });
   } catch {
-    worker.postMessage({ id, status: 'error', reason: 'encode-error' });
+    worker.postMessage({ id, status: 'error', reason: 'encode-error', seq });
   } finally {
     if (typeof bitmap?.close === 'function') bitmap.close();
   }

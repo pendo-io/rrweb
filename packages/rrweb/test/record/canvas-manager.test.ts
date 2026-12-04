@@ -773,6 +773,275 @@ describe('CanvasManager worker replies', () => {
   });
 });
 
+describe('CanvasManager worker timeout', () => {
+  const VALID = { ...FRAME, width: 100, height: 50 };
+  const startEncoding = async (canvasOptions?: CanvasOptions) => {
+    addCanvas();
+    start(canvasOptions);
+    await tick(1000);
+  };
+  const seqs = () =>
+    worker.postMessage.mock.calls
+      .filter(([m]) => m.kind === 'encode')
+      .map(([m]) => m.seq);
+  const answer = (n: number, data: object = VALID) =>
+    reply({ ...data, seq: seqs()[n] });
+
+  it('frees a canvas with no reply after 5 s, reports once, and samples it again', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(4999);
+    await tick(1500);
+    expect([encodes(), sent()]).toEqual([1, []]);
+    vi.advanceTimersByTime(1);
+    expect(sent()).toEqual(['1 encode-error']);
+    await tick(2000);
+    expect(encodes()).toBe(2);
+    vi.advanceTimersByTime(5000);
+    await tick(2500);
+    expect([encodes(), sent(), mutationCb.mock.calls]).toEqual([
+      3,
+      ['1 encode-error'],
+      [],
+    ]);
+  });
+
+  it('drops the late reply and records the next one', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    answer(0);
+    expect([mutationCb.mock.calls, sent()]).toEqual([[], ['1 encode-error']]);
+    answer(1);
+    expect(drawArgs(0)).toEqual([0, 0, 100, 50]);
+    expect(sent()).toEqual(['1 encode-error', '1 readable']);
+  });
+
+  it('drops a late reply that lands before the next sample', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    answer(0, { status: 'error', reason: 'tainted' });
+    answer(0);
+    await tick(1500);
+    expect([encodes(), mutationCb.mock.calls, sent()]).toEqual([
+      2,
+      [],
+      ['1 encode-error'],
+    ]);
+    answer(1);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('records the current reply when earlier requests never come back', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    vi.advanceTimersByTime(5000);
+    await tick(2000);
+    answer(2);
+    answer(0);
+    answer(1);
+    expect([seqs(), mutationCb.mock.calls.length]).toEqual([[1, 2, 3], 1]);
+  });
+
+  it('drops a reply with another request seq and keeps waiting', async () => {
+    await startEncoding();
+    reply({ ...VALID, seq: 99 });
+    await tick(1500);
+    expect([encodes(), mutationCb.mock.calls, sent()]).toEqual([1, [], []]);
+    answer(0);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the worker to forget a canvas that timed out', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    expect(worker.postMessage.mock.calls.map(([m]) => m.kind)).toEqual([
+      'encode',
+      'forget',
+      'encode',
+    ]);
+    expect(worker.postMessage.mock.calls[1][0]).toEqual({
+      kind: 'forget',
+      id: 1,
+    });
+  });
+
+  it('switches to the main thread after 3 timeouts in a row', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    vi.advanceTimersByTime(5000);
+    reply({ ...VALID, seq: 99 });
+    reply({ ...VALID, id: 7 });
+    await tick(2000);
+    expect(worker.terminate).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(5000);
+    expect([worker.terminate.mock.calls.length, vi.getTimerCount()]).toEqual([
+      1, 0,
+    ]);
+    await tick(3000);
+    expect([encodes(), encoder.encode.mock.calls.length]).toEqual([3, 1]);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts at most one timeout per sampling round', async () => {
+    addCanvas();
+    addCanvas();
+    addCanvas();
+    start();
+    await tick(1000);
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    vi.advanceTimersByTime(5000);
+    expect([worker.terminate.mock.calls.length, encodes()]).toEqual([0, 6]);
+  });
+
+  it('keeps the worker when it replies in time between timeouts', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    vi.advanceTimersByTime(5000);
+    await tick(2000);
+    answer(2);
+    await tick(2500);
+    vi.advanceTimersByTime(5000);
+    expect([worker.terminate.mock.calls.length, encodes()]).toEqual([0, 4]);
+  });
+
+  it('takes a reply without seq as the answer to the current request', async () => {
+    await startEncoding();
+    vi.advanceTimersByTime(5000);
+    reply(VALID);
+    expect(mutationCb).not.toHaveBeenCalled();
+    await tick(1500);
+    reply(VALID);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('times out each canvas on its own', async () => {
+    addCanvas();
+    addCanvas();
+    start();
+    await tick(1000);
+    reply({ ...VALID, id: 2 });
+    vi.advanceTimersByTime(5000);
+    expect(sent()).toEqual(['1 encode-error']);
+    await tick(1500);
+    expect(encodedIds()).toEqual([1, 2, 1, 2]);
+  });
+
+  it('clears the timer when the reply arrives in time', async () => {
+    await startEncoding();
+    const timers = vi.getTimerCount();
+    reply(VALID);
+    expect(vi.getTimerCount()).toBe(timers - 1);
+    vi.advanceTimersByTime(10000);
+    await tick(1500);
+    reply(VALID);
+    expect([sent(), mutationCb.mock.calls.length]).toEqual([[], 2]);
+  });
+
+  it('frees a request in flight at a full snapshot without a status', async () => {
+    await startEncoding();
+    manager.onFullSnapshot();
+    vi.advanceTimersByTime(5000);
+    await tick(1500);
+    expect([encodes(), sent()]).toEqual([2, []]);
+    answer(0);
+    expect(mutationCb).not.toHaveBeenCalled();
+    answer(1);
+    expect(mutationCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('frees a removed canvas without a status', async () => {
+    const canvas = addCanvas();
+    start();
+    await tick(1000);
+    canvas.remove();
+    await tick(1500);
+    vi.advanceTimersByTime(5000);
+    document.body.appendChild(canvas);
+    await tick(2000);
+    expect([encodedIds(), sent()]).toEqual([[1, 1], []]);
+  });
+
+  it('clears timers when switching to the main thread', async () => {
+    start({ workerFactory: () => worker as never });
+    const timers = vi.getTimerCount();
+    addCanvas();
+    await tick(1000);
+    expect(vi.getTimerCount()).toBe(timers + 1);
+    worker.onerror();
+    expect(vi.getTimerCount()).toBe(timers);
+    await tick(2000);
+    reply(VALID);
+    expect([
+      encoder.encode.mock.calls.length,
+      mutationCb.mock.calls.length,
+    ]).toEqual([1, 1]);
+    vi.advanceTimersByTime(5000);
+    expect(sent()).toEqual([]);
+  });
+
+  it.each(['stop', 'reset'] as const)(
+    'leaves no timers after %s',
+    async (method) => {
+      await startEncoding();
+      manager[method]();
+      expect(vi.getTimerCount()).toBe(0);
+      reply(VALID);
+      expect([mutationCb.mock.calls, sent()]).toEqual([[], []]);
+    },
+  );
+
+  it('drops frames longer than maxFrameBytes', async () => {
+    await startEncoding({ maxFrameBytes: 8 });
+    reply({ ...VALID, base64: 'AAAAAAA=' });
+    await tick(1500);
+    reply({ ...VALID, base64: 'AAAAAAAAAAA=' });
+    expect([mutationCb.mock.calls.length, sent()]).toEqual([
+      1,
+      ['1 encode-error'],
+    ]);
+    await tick(2000);
+    expect(encodes()).toBe(3);
+  });
+
+  it('reports frames over maxFrameBytes once until the next full snapshot', async () => {
+    await startEncoding({ maxFrameBytes: 8 });
+    const big = { ...VALID, base64: 'AAAAAAAAAAA=' };
+    reply(big);
+    await tick(1500);
+    reply(VALID);
+    await tick(2000);
+    reply(big);
+    expect(sent()).toEqual(['1 encode-error', '1 readable']);
+    manager.onFullSnapshot();
+    reply(big);
+    await tick(2500);
+    reply(big);
+    expect(sent()).toEqual(['1 encode-error', '1 readable', '1 encode-error']);
+  });
+
+  it.each([undefined, 0, -1, NaN, '4'])(
+    'keeps frames of any length when maxFrameBytes is %s',
+    async (maxFrameBytes) => {
+      await startEncoding({ maxFrameBytes: maxFrameBytes as never });
+      reply({ ...VALID, base64: 'A'.repeat(100000) });
+      expect([mutationCb.mock.calls.length, sent()]).toEqual([1, []]);
+    },
+  );
+
+  it('applies maxFrameBytes on the main thread', async () => {
+    encoder.encode.mockImplementation(async (id, _, w, h) => {
+      return { id, width: w, height: h, ...FRAME, base64: 'AAAAAAA=' };
+    });
+    await startEncoding({ workerFactory: throwing, maxFrameBytes: 4 });
+    expect([mutationCb.mock.calls, sent()]).toEqual([[], ['1 encode-error']]);
+  });
+});
+
 describe('WebGL context tagger', () => {
   const GL1 = ['clear', 'drawArrays', 'drawElements'];
   const GL2 = [
