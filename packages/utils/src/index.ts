@@ -115,6 +115,12 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
   );
 
   if (isUntaintedAccessors && isUntaintedMethods) {
+    for (const accessor of accessorNames as readonly string[])
+      (untaintedAccessorCache[key] ||= {})[accessor] = (
+        Object.getOwnPropertyDescriptor(defaultPrototype, accessor) as {
+          get: (this: PrototypeOwner) => unknown;
+        }
+      ).get;
     untaintedBasePrototype[key] = candidate.prototype as BasePrototypeCache[T];
     return candidate.prototype as BasePrototypeCache[T];
   }
@@ -285,8 +291,12 @@ export function getRootNode(n: Node): Node {
 }
 
 export function host(n: ShadowRoot): Element | null {
-  if (!n || !('host' in n)) return null;
-  return getUntaintedAccessor('ShadowRoot', n, 'host');
+  if (!n) return null;
+  try {
+    return getUntaintedAccessor('ShadowRoot', n, 'host');
+  } catch {
+    return null;
+  }
 }
 
 export function styleSheets(n: ShadowRoot): StyleSheetList {
@@ -294,8 +304,12 @@ export function styleSheets(n: ShadowRoot): StyleSheetList {
 }
 
 export function shadowRoot(n: Node): ShadowRoot | null {
-  if (!n || !('shadowRoot' in n)) return null;
-  return getUntaintedAccessor('Element', n as Element, 'shadowRoot');
+  if (!n || !('shadowRoot' in n || n.nodeType === n.ELEMENT_NODE)) return null;
+  try {
+    return getUntaintedAccessor('Element', n as Element, 'shadowRoot');
+  } catch {
+    return null;
+  }
 }
 
 export function assignedSlot(n: Element): HTMLSlotElement | null {

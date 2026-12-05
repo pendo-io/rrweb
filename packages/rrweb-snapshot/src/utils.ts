@@ -36,12 +36,11 @@ export function isElement(n: Node): n is Element {
 
 export function isShadowRoot(n: Node): n is ShadowRoot {
   const hostEl: Element | null =
-    // anchor and textarea elements also have a `host` property
-    // but only shadow roots have a `mode` property
-    (n && 'host' in n && 'mode' in n && dom.host(n as ShadowRoot)) || null;
-  return Boolean(
-    hostEl && 'shadowRoot' in hostEl && dom.shadowRoot(hostEl) === n,
-  );
+    (n &&
+      n.nodeType === n.DOCUMENT_FRAGMENT_NODE &&
+      dom.host(n as ShadowRoot)) ||
+    null;
+  return Boolean(hostEl && dom.shadowRoot(hostEl) === n);
 }
 
 /**
