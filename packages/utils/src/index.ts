@@ -115,6 +115,12 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
   );
 
   if (isUntaintedAccessors && isUntaintedMethods) {
+    for (const accessor of accessorNames as readonly string[])
+      (untaintedAccessorCache[key] ||= {})[accessor] = (
+        Object.getOwnPropertyDescriptor(defaultPrototype, accessor) as {
+          get: (this: PrototypeOwner) => unknown;
+        }
+      ).get;
     untaintedBasePrototype[key] = candidate.prototype as BasePrototypeCache[T];
     return candidate.prototype as BasePrototypeCache[T];
   }
@@ -294,7 +300,7 @@ export function styleSheets(n: ShadowRoot): StyleSheetList {
 }
 
 export function shadowRoot(n: Node): ShadowRoot | null {
-  if (!n || !('shadowRoot' in n)) return null;
+  if (!n || !('shadowRoot' in n || n.nodeType === n.ELEMENT_NODE)) return null;
   return getUntaintedAccessor('Element', n as Element, 'shadowRoot');
 }
 
