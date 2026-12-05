@@ -635,6 +635,15 @@ export type canvasStatusPayload = {
 
 export type canvasStatusCallback = (p: canvasStatusPayload) => void;
 
+export const CANVAS_WORKER_TAG = 'rrweb-canvas-worker';
+
+export type canvasWorkerPayload = {
+  status: 'main-thread';
+  reason: 'unavailable' | 'error' | 'timeout';
+};
+
+export type canvasWorkerCallback = (p: canvasWorkerPayload) => void;
+
 export type fontParam = {
   family: string;
   fontSource: string;

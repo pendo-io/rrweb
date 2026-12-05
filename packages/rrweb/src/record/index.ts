@@ -24,6 +24,7 @@ import {
 import type { recordOptions } from '../types';
 import {
   CANVAS_STATUS_TAG,
+  CANVAS_WORKER_TAG,
   EventType,
   type eventWithoutTime,
   type eventWithTime,
@@ -33,6 +34,7 @@ import {
   type scrollCallback,
   type canvasMutationParam,
   type canvasStatusPayload,
+  type canvasWorkerPayload,
   type adoptedStyleSheetParam,
 } from '@rrweb/types';
 import type { CrossOriginIframeMessageEventContent } from '../types';
@@ -279,6 +281,12 @@ function record<T = eventWithTime>(
       data: { tag: CANVAS_STATUS_TAG, payload },
     });
 
+  const wrappedCanvasWorkerEmit = (payload: canvasWorkerPayload) =>
+    wrappedEmit({
+      type: EventType.Custom,
+      data: { tag: CANVAS_WORKER_TAG, payload },
+    });
+
   const wrappedAdoptedStyleSheetEmit = (a: adoptedStyleSheetParam) =>
     wrappedEmit({
       type: EventType.IncrementalSnapshot,
@@ -323,6 +331,7 @@ function record<T = eventWithTime>(
     recordCanvas,
     mutationCb: wrappedCanvasMutationEmit,
     statusCb: wrappedCanvasStatusEmit,
+    workerCb: wrappedCanvasWorkerEmit,
     win: window,
     blockClass,
     blockSelector,

@@ -5,6 +5,7 @@ import type * as puppeteer from 'puppeteer';
 import { vi } from 'vitest';
 import {
   CANVAS_STATUS_TAG,
+  CANVAS_WORKER_TAG,
   EventType,
   IncrementalSource,
   type eventWithTime,
@@ -23,6 +24,12 @@ describe('record canvas FPS', () => {
     events.flatMap((e) =>
       e.type === EventType.Custom && e.data.tag === CANVAS_STATUS_TAG
         ? [e.data.payload]
+        : [],
+    );
+  const workerReports = () =>
+    events.flatMap((e) =>
+      e.type === EventType.Custom && e.data.tag === CANVAS_WORKER_TAG
+        ? [{ index: events.indexOf(e), payload: e.data.payload }]
         : [],
     );
   const frameIds = () =>
@@ -343,4 +350,42 @@ describe('record canvas FPS', () => {
     expect(JSON.stringify(fullSnapshots[2])).not.toContain('rr_dataURL');
     expect(dataURLEvents()).toBe(2);
   });
+
+  it.each([true, false])(
+    'reports recording on the main thread once, after the first full snapshot (worker blocked: %s)',
+    async (blocked) => {
+      await page.evaluate((blocked) => {
+        const canvas = document.body.appendChild(
+          document.createElement('canvas'),
+        );
+        const ctx = canvas.getContext('2d')!;
+        setInterval(() => ctx.fillRect(Math.random() * 300, 0, 10, 10), 50);
+        (window as any).start(
+          blocked
+            ? {
+                workerFactory: () => {
+                  throw new DOMException('blocked', 'SecurityError');
+                },
+              }
+            : {},
+        );
+        (window as any).rrweb.record.takeFullSnapshot();
+      }, blocked);
+      await page.waitForTimeout(1500);
+
+      expect(frameIds().length).toBeGreaterThan(0);
+      expect(workerReports()).toEqual(
+        blocked
+          ? [
+              {
+                index:
+                  events.findIndex((e) => e.type === EventType.FullSnapshot) +
+                  1,
+                payload: { status: 'main-thread', reason: 'unavailable' },
+              },
+            ]
+          : [],
+      );
+    },
+  );
 });
