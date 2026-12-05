@@ -188,15 +188,13 @@ export class CanvasManager {
     let stopped = false;
     let busy = false;
 
+    const isNew = (id: number, reason?: canvasStatusPayload['reason']) =>
+      (statuses.get(id) ?? 'readable') !== (reason ?? 'readable') ||
+      resend.has(id);
+
     const report = (id: number, reason?: canvasStatusPayload['reason']) => {
-      const status = reason ?? 'readable';
       const canvas = canvases.get(id);
-      if (
-        stopped ||
-        !canvas ||
-        ((statuses.get(id) ?? 'readable') === status && !resend.has(id))
-      )
-        return;
+      if (stopped || !canvas || !isNew(id, reason)) return;
       resend.delete(id);
       reason ? statuses.set(id, reason) : statuses.delete(id);
       statusCb?.({
@@ -321,15 +319,22 @@ export class CanvasManager {
     const getCanvas = (): HTMLCanvasElement[] => {
       const matchedCanvas: HTMLCanvasElement[] = [];
       win.document.querySelectorAll('canvas').forEach((canvas) => {
-        if (
-          !isBlocked(canvas, blockClass, blockSelector, true) &&
-          !isCanvasBlockedInShadow(canvas, blockClass, blockSelector) &&
-          !isCanvasMasked(canvas, this.maskSelector)
-        ) {
+        if (!isBlocked(canvas, blockClass, blockSelector, true)) {
           matchedCanvas.push(canvas);
         }
       });
       return matchedCanvas;
+    };
+
+    const isShown = (id: number) => {
+      const canvas = canvases.get(id)!;
+      if (
+        !isCanvasBlockedInShadow(canvas, blockClass, blockSelector) &&
+        !isCanvasMasked(canvas, this.maskSelector)
+      )
+        return true;
+      canvases.delete(id);
+      return false;
     };
 
     const snapshotCanvases = async () => {
@@ -341,7 +346,8 @@ export class CanvasManager {
       }
       const ids = new Set(
         [...observedIds].filter(
-          (id) => keepObserved && canvases.has(id) && !unreadable(id),
+          (id) =>
+            keepObserved && canvases.has(id) && !unreadable(id) && isShown(id),
         ),
       );
       keepObserved = true;
@@ -349,9 +355,14 @@ export class CanvasManager {
         (a, b) => +unreadable(a) - +unreadable(b),
       );
       for (const id of byReadable) {
-        if (ids.size < maxCanvases) ids.add(id);
-        else if (!ids.has(id))
-          report(id, unreadable(id) ? statuses.get(id) : 'limit');
+        if (ids.has(id)) continue;
+        const reason = unreadable(id) ? statuses.get(id) : 'limit';
+        const free = ids.size < maxCanvases;
+        // Walk only before taking a slot or sending a new status; isShown drops hidden canvases.
+        // Rule: no canvas takes a slot without a walk in the same tick.
+        if ((free || reason !== 'limit' || isNew(id, reason)) && !isShown(id))
+          continue;
+        free ? ids.add(id) : report(id, reason);
       }
       statuses.forEach((_, id) => canvases.has(id) || statuses.delete(id));
       observedIds.forEach((id) => {
