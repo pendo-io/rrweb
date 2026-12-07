@@ -252,11 +252,27 @@ export function _isBlockedElement(
 
 const inertDocuments: Record<string, Document | null> = {};
 
+let walkWarned = false;
+const isWalkUntainted = () => {
+  const untainted =
+    dom.isUntainted('Node') &&
+    dom.isUntainted('Element') &&
+    dom.isUntainted('ShadowRoot');
+  if (!untainted && !walkWarned) {
+    walkWarned = true;
+    console.warn(
+      'rrweb: native DOM accessors could not be verified, canvases are blocked',
+    );
+  }
+  return untainted;
+};
+
 export function isCanvasBlockedInShadow(
   canvas: HTMLElement,
   blockClass: string | RegExp,
   blockSelector: string | null,
 ): boolean {
+  if (!isWalkUntainted()) return true;
   const chain: Element[] = [];
   let crossed = false;
   for (let el: Element | null = canvas; el; ) {
@@ -300,6 +316,7 @@ export function isCanvasMasked(
   selector: string | null | undefined,
 ): boolean {
   if (!selector) return false;
+  if (!isWalkUntainted()) return true;
   try {
     for (let el: Element | null = canvas; el; ) {
       if (el.matches(selector)) return true;

@@ -1,4 +1,9 @@
-type PrototypeOwner = Node | ShadowRoot | MutationObserver | Element | EventTarget;
+type PrototypeOwner =
+  | Node
+  | ShadowRoot
+  | MutationObserver
+  | Element
+  | EventTarget;
 type TypeofPrototypeOwner =
   | typeof Node
   | typeof ShadowRoot
@@ -34,13 +39,15 @@ const testableAccessors = {
 
 const testableMethods = {
   Node: ['contains', 'getRootNode'] as const,
-  ShadowRoot: ['getSelection'],
+  ShadowRoot: [] as const,
   Element: ['querySelector', 'querySelectorAll'],
   MutationObserver: ['constructor'],
   EventTarget: ['addEventListener', 'removeEventListener'],
 } as const;
 
 const untaintedBasePrototype: Partial<BasePrototypeCache> = {};
+// A failed iframe lookup is kept for the session, across stop() / record().
+const taintedBasePrototype: Partial<BasePrototypeCache> = {};
 const untaintedBaseIframeCleanup: Partial<
   Record<keyof BasePrototypeCache, () => void>
 > = {};
@@ -50,6 +57,51 @@ type WindowWithZone = typeof globalThis & {
     __symbol__?: (key: string) => string;
   };
 };
+
+const fnToString = Function.prototype.call.bind(
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  Function.prototype.toString,
+) as (fn: unknown) => string;
+const apply = Reflect.apply;
+
+function isNative(fn: unknown, name: PropertyKey, probe?: object): boolean {
+  try {
+    const text = fnToString(fn);
+    const n = name as string;
+    if (
+      text !== `function ${n}() { [native code] }` &&
+      text !== `function get ${n}() { [native code] }` &&
+      text !== `function ${n}() {\n    [native code]\n}`
+    )
+      return false;
+    if (probe) apply(fn as () => unknown, probe, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function probeFor(key: keyof BasePrototypeCache): object | undefined {
+  try {
+    const el = document.createElement('div');
+    return key === 'ShadowRoot' ? el.attachShadow({ mode: 'open' }) : el;
+  } catch {
+    return undefined;
+  }
+}
+
+function zoneOriginal(key: string, method: string): unknown {
+  const zoneSymbol = (globalThis as WindowWithZone)?.Zone?.__symbol__?.(method);
+  if (!zoneSymbol) return undefined;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const classProto = (globalThis as Record<string, any>)[key]?.prototype as
+    | Record<string, unknown>
+    | undefined;
+  const original =
+    (globalThis as Record<string, unknown>)[zoneSymbol] ??
+    classProto?.[zoneSymbol];
+  return isNative(original, method) ? original : undefined;
+}
 
 type WindowWithUnpatchedSymbols = typeof globalThis &
   Record<string, TypeofPrototypeOwner>;
@@ -82,6 +134,8 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
 ): BasePrototypeCache[T] {
   if (untaintedBasePrototype[key])
     return untaintedBasePrototype[key] as BasePrototypeCache[T];
+  if (taintedBasePrototype[key])
+    return taintedBasePrototype[key] as BasePrototypeCache[T];
 
   const candidate =
     angularZoneUnpatchedAlternative(key) ||
@@ -91,14 +145,16 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
   // use list of testable accessors to check if the prototype is tainted
   const accessorNames =
     key in testableAccessors ? testableAccessors[key] : undefined;
+  const probe = accessorNames?.length ? probeFor(key) : undefined;
   const isUntaintedAccessors = Boolean(
     accessorNames &&
       // @ts-expect-error 2345
       accessorNames.every((accessor: keyof typeof defaultPrototype) =>
-        Boolean(
-          Object.getOwnPropertyDescriptor(defaultPrototype, accessor)
-            ?.get?.toString()
-            .includes('[native code]'),
+        isNative(
+          // eslint-disable-next-line @typescript-eslint/unbound-method
+          Object.getOwnPropertyDescriptor(defaultPrototype, accessor)?.get,
+          accessor,
+          probe,
         ),
       ),
   );
@@ -109,8 +165,10 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
       methodNames.every(
         // @ts-expect-error 2345
         (method: keyof typeof defaultPrototype) =>
-          typeof defaultPrototype[method] === 'function' &&
-          defaultPrototype[method]?.toString().includes('[native code]'),
+          isNative(
+            defaultPrototype[method],
+            method === 'constructor' ? key : method,
+          ),
       ),
   );
 
@@ -121,25 +179,29 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
           get: (this: PrototypeOwner) => unknown;
         }
       ).get;
+    for (const method of methodNames as readonly string[])
+      untaintedMethodCache[`${key}.${method}`] = (zoneOriginal(key, method) ||
+        (defaultPrototype as unknown as Record<string, unknown>)[
+          method
+        ]) as BaseMethod<T>;
     untaintedBasePrototype[key] = candidate.prototype as BasePrototypeCache[T];
     return candidate.prototype as BasePrototypeCache[T];
   }
 
+  if (!document.body) return defaultPrototype;
+  let iframeEl: HTMLIFrameElement | undefined;
   try {
-    const iframeEl = document.createElement('iframe');
+    iframeEl = document.createElement('iframe');
     iframeEl.style.display = 'none';
     document.body.appendChild(iframeEl);
     const win = iframeEl.contentWindow;
-    if (!win) return candidate.prototype as BasePrototypeCache[T];
+    if (!win) return (taintedBasePrototype[key] = defaultPrototype);
 
     // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-explicit-any
     const untaintedObject = (win as any)[key]
       .prototype as BasePrototypeCache[T];
 
-    if (!untaintedObject) {
-      iframeEl.remove();
-      return defaultPrototype;
-    }
+    if (!untaintedObject) return (taintedBasePrototype[key] = defaultPrototype);
 
     // WebKit/Safari: WebKit tears down an iframe's ScriptExecutionContext when it is
     // detached from the DOM. MutationObserver.deliver() silently drops callbacks when
@@ -150,15 +212,20 @@ export function getUntaintedPrototype<T extends keyof BasePrototypeCache>(
       // rr-block prevents rrweb from serializing this iframe in subsequent snapshots
       iframeEl.classList.add('rr-block');
       iframeEl.setAttribute('__rrwebUntaintedMutationObserver', '');
-      untaintedBaseIframeCleanup[key] = () => iframeEl.remove();
-    } else {
-      iframeEl.remove();
+      untaintedBaseIframeCleanup[key] = () => iframeEl?.remove();
     }
 
     return (untaintedBasePrototype[key] = untaintedObject);
   } catch {
-    return defaultPrototype;
+    return (taintedBasePrototype[key] = defaultPrototype);
+  } finally {
+    if (!untaintedBaseIframeCleanup[key]) iframeEl?.remove();
   }
+}
+
+export function isUntainted(key: keyof BasePrototypeCache): boolean {
+  getUntaintedPrototype(key);
+  return Boolean(untaintedBasePrototype[key]);
 }
 
 const untaintedAccessorCache: Record<
@@ -186,7 +253,9 @@ export function getUntaintedAccessor<
 
   if (!untaintedAccessor) return instance[accessor];
 
-  (untaintedAccessorCache[key] ||= {})[accessor as string] = untaintedAccessor;
+  if (untaintedBasePrototype[key])
+    (untaintedAccessorCache[key] ||= {})[accessor as string] =
+      untaintedAccessor;
 
   return untaintedAccessor.call(instance) as BasePrototypeCache[K][T];
 }
@@ -218,22 +287,12 @@ export function getUntaintedMethod<
   //   - global methods (e.g. setTimeout): on globalThis directly
   //   - prototype methods (e.g. addEventListener): on the class prototype,
   //     i.e. globalThis[key].prototype[Zone.__symbol__(method)]
-  const zoneSymbol = (globalThis as WindowWithZone)?.Zone?.__symbol__?.(
-    String(method),
-  );
-  if (zoneSymbol) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const classProto = (globalThis as Record<string, any>)[key]
-      ?.prototype as Record<string, unknown> | undefined;
-    const nativeFromZone =
-      (globalThis as Record<string, unknown>)[zoneSymbol] ??
-      classProto?.[zoneSymbol];
-    if (typeof nativeFromZone === 'function') {
-      untaintedMethodCache[cacheKey] = nativeFromZone as BaseMethod<K>;
-      return (nativeFromZone as BaseMethod<K>).bind(
-        instance,
-      ) as BasePrototypeCache[K][T];
-    }
+  const nativeFromZone = zoneOriginal(key, String(method));
+  if (nativeFromZone) {
+    untaintedMethodCache[cacheKey] = nativeFromZone as BaseMethod<K>;
+    return (nativeFromZone as BaseMethod<K>).bind(
+      instance,
+    ) as BasePrototypeCache[K][T];
   }
 
   const untaintedPrototype = getUntaintedPrototype(key);
@@ -241,7 +300,8 @@ export function getUntaintedMethod<
 
   if (typeof untaintedMethod !== 'function') return instance[method];
 
-  untaintedMethodCache[cacheKey] = untaintedMethod as BaseMethod<K>;
+  if (untaintedBasePrototype[key])
+    untaintedMethodCache[cacheKey] = untaintedMethod as BaseMethod<K>;
 
   return untaintedMethod.bind(instance) as BasePrototypeCache[K][T];
 }
@@ -333,7 +393,11 @@ export function addEventListener(
   listener: EventListenerOrEventListenerObject | null,
   options?: boolean | AddEventListenerOptions,
 ): void {
-  getUntaintedMethod('EventTarget', n, 'addEventListener')(type, listener, options);
+  getUntaintedMethod('EventTarget', n, 'addEventListener')(
+    type,
+    listener,
+    options,
+  );
 }
 
 export function removeEventListener(
@@ -459,4 +523,5 @@ export default {
   nowTimestamp,
   mutationObserverCtor,
   patch,
+  isUntainted,
 };

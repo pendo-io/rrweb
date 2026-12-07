@@ -5,6 +5,7 @@ import type * as puppeteer from 'puppeteer';
 import { vi } from 'vitest';
 import {
   EventType,
+  IncrementalSource,
   type eventWithTime,
   type serializedNodeWithId,
 } from '@rrweb/types';
@@ -926,6 +927,96 @@ describe('record canvas first frame', () => {
         }) as typeof createImageBitmap;
         const wait = () => new Promise((r) => setTimeout(r, 400));
         performance.now = () => 0;
+        const E = Element.prototype as any;
+        const get = Object.getOwnPropertyDescriptor(E, 'assignedSlot')!.get!;
+        const native = 'function get assignedSlot() { [native code] }';
+        const looksNative = (fn: () => null) =>
+          Object.assign(fn, { toString: () => native });
+        const blockIframe = (how: string) =>
+          Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+            get() {
+              if (how === 'throw') throw new Error('blocked');
+              return null;
+            },
+          });
+        const spoofs: Record<string, () => unknown> = {
+          bound: () => (() => null).bind(null),
+          proxy: () => new Proxy(get, { apply: () => null }),
+          comment: () => new Function('return null // [native code]'),
+          toString: () => looksNative(() => null),
+          other: () => Object.getOwnPropertyDescriptor(E, 'shadowRoot')!.get,
+          zone: () => {
+            const proto = Object.create(E, Object.getOwnPropertyDescriptors(E));
+            Object.defineProperty(proto, 'assignedSlot', {
+              get: looksNative(() => null),
+            });
+            Object.assign(window, {
+              Zone: { __symbol__: (k: string) => `__zone_symbol__${k}` },
+              __zone_symbol__Element: { prototype: proto },
+            });
+            return get;
+          },
+          nobody: () => {
+            Object.defineProperty(E, 'shadowRoot', { get: () => null });
+            document.body.remove();
+            return () => null;
+          },
+          lateToString: () => {
+            const fake = () => null;
+            const { toString } = Function.prototype;
+            Function.prototype.toString = function (this: unknown) {
+              return this === fake ? native : toString.call(this);
+            };
+            return fake;
+          },
+          call: () => {
+            const fake = () => null;
+            const { call } = Function.prototype;
+            Function.prototype.call = function (this: any, self, ...a) {
+              return self === fake ? native : call.apply(this, [self, ...a]);
+            };
+            return fake;
+          },
+          anchorHost: () => {
+            const anchor = HTMLAnchorElement.prototype;
+            Object.defineProperty(ShadowRoot.prototype, 'host', {
+              get: Object.getOwnPropertyDescriptor(anchor, 'host')!.get,
+            });
+            return get;
+          },
+          firefox: () => {
+            delete (ShadowRoot.prototype as any).getSelection;
+            return blockIframe('null') && get;
+          },
+          throw: () => blockIframe('throw') && (() => null),
+          null: () => blockIframe('null') && (() => null),
+          csp: () => () => null,
+          create: () => {
+            const { createElement } = document;
+            document.createElement = function (this: Document, tag: string) {
+              if (tag === 'iframe') throw new Error('blocked');
+              return createElement.call(this, tag);
+            } as typeof createElement;
+            return () => null;
+          },
+          node: () => {
+            const { contains } = Node.prototype;
+            Node.prototype.contains = function (this: Node, other) {
+              return contains.call(this, other);
+            };
+            return blockIframe('null') && get;
+          },
+          shadow: () => {
+            const S = ShadowRoot.prototype;
+            const { get: host } = Object.getOwnPropertyDescriptor(S, 'host')!;
+            Object.defineProperty(S, 'host', { get: host!.bind(document) });
+            return blockIframe('null') && get;
+          },
+        };
+        const [name, how] = patch.split(':');
+        const body = document.body;
+        if (name === 'spoof')
+          Object.defineProperty(E, 'assignedSlot', { get: spoofs[how]() });
         const { record } = (window as any).rrweb;
         record({
           emit: (window as any).emit,
@@ -938,12 +1029,13 @@ describe('record canvas first frame', () => {
           },
           ...options,
         });
+        document.documentElement.appendChild(body);
         await wait();
-        const [name, how] = patch.split(':');
         const target: any =
           name in Element.prototype ? Element.prototype : ShadowRoot.prototype;
         if (how === 'delete') delete target[name];
-        else if (how) Object.defineProperty(target, name, { get: () => null });
+        else if (how && name !== 'spoof')
+          Object.defineProperty(target, name, { get: () => null });
         const host = (parent: Node, html: string) => {
           const el = parent.appendChild(document.createElement('div'));
           el.attachShadow({ mode: 'open' }).innerHTML = html;
@@ -955,7 +1047,6 @@ describe('record canvas first frame', () => {
           canvas.getContext('2d')!.fillRect(0, 0, 10, 10);
           return parent.appendChild(canvas);
         };
-        const body = document.body;
         add(body, 'plain');
         add(host(body, '<slot></slot>'), 'slottedPlain');
         add(host(body, '<div class="mask"><slot></slot></div>'), 'maskedSlot');
@@ -987,8 +1078,21 @@ describe('record canvas first frame', () => {
       'shadowRoot:delete',
       'host:delete',
       'mode:delete',
+      ...[
+        'bound',
+        'proxy',
+        'comment',
+        'toString',
+        'other',
+        'zone',
+        'nobody',
+        'lateToString',
+        'call',
+        'anchorHost',
+        'firefox',
+      ].map((spoof) => `spoof:${spoof}`),
     ]) {
-      it(`never reads a canvas slotted into masked or blocked content after record() (${path}, ${
+      it(`never reads a canvas slotted into masked or blocked content on a patched page (${path}, ${
         patch || 'unpatched'
       })`, async () => {
         const reads = await patchedAfterRecord(patch, options);
@@ -1006,6 +1110,130 @@ describe('record canvas first frame', () => {
         expect(reads).toContain('frame:slottedPlain');
       });
     }
+  }
+
+  const failPaths = {
+    ...leakPaths,
+    command: { canvasOptions: { maskSelector: '.mask' }, sampling: {} },
+  };
+  for (const [walk, options] of Object.entries(failPaths)) {
+    for (const how of ['throw', 'null', 'csp', 'create', 'node', 'shadow']) {
+      it(`fails closed and leaves no iframe when the clean iframe lookup fails (${walk}, ${how})`, async () => {
+        if (how === 'csp') {
+          await page.setRequestInterception(true);
+          page.on('request', (r) =>
+            r.respond({
+              contentType: 'text/html',
+              headers: { 'Content-Security-Policy': 'sandbox allow-scripts' },
+              body: '<html><body></body></html>',
+            }),
+          );
+          await page.reload();
+          await page.addScriptTag({
+            path: path.resolve(__dirname, '../../dist/rrweb.umd.cjs'),
+          });
+        }
+        const warnings: string[] = [];
+        page.on('console', (m) => {
+          if (m.text().includes('could not be verified'))
+            warnings.push(m.text());
+        });
+        const reads = await patchedAfterRecord(`spoof:${how}`, options);
+        const canvases = events
+          .filter((e) => e.type === EventType.FullSnapshot)
+          .flatMap((e: any) => canvasAttributes(e.data.node));
+        expect(reads).toEqual([]);
+        expect(canvases.map((c: any) => c.class)).toContain('maskedSlot');
+        expect(canvases.filter((c: any) => c.rr_dataURL)).toEqual([]);
+        expect(
+          events.filter(
+            (e) =>
+              e.type === EventType.IncrementalSnapshot &&
+              e.data.source === IncrementalSource.CanvasMutation,
+          ),
+        ).toEqual([]);
+        expect(warnings).toHaveLength(1);
+        expect(
+          await page.evaluate(() => document.querySelectorAll('iframe').length),
+        ).toBe(0);
+      });
+    }
+  }
+
+  it('never calls a DOM method patched after record()', async () => {
+    const calls = await page.evaluate(async () => {
+      const calls: string[] = [];
+      const wait = () => new Promise((r) => setTimeout(r, 400));
+      (window as any).rrweb.record({
+        emit: (window as any).emit,
+        recordCanvas: true,
+        sampling: { canvas: 4 },
+        canvasOptions: { maxCanvases: 5 },
+      });
+      await wait();
+      for (const name of ['contains', 'getRootNode'] as const) {
+        const original = Node.prototype[name] as (...a: unknown[]) => unknown;
+        (Node.prototype as any)[name] = function (this: Node, ...a: unknown[]) {
+          calls.push(name);
+          return original.apply(this, a);
+        };
+      }
+      const el = document.body.appendChild(document.createElement('div'));
+      el.attachShadow({ mode: 'open' }).innerHTML =
+        '<canvas width="10" height="10"></canvas>';
+      el.remove();
+      document.body.appendChild(el);
+      await wait();
+      (window as any).rrweb.record.takeFullSnapshot();
+      await wait();
+      return calls;
+    });
+    expect(calls).toEqual([]);
+    expect(events.some((e) => e.type === EventType.FullSnapshot)).toBe(true);
+  });
+
+  for (const when of ['before', 'after', 'fake']) {
+    it(`keeps rrweb listeners out of a zone.js patched addEventListener (${when})`, async () => {
+      const zone = () =>
+        page.evaluate((fake) => {
+          const sym = (k: string) => `__zone_symbol__${k}`;
+          const proto = EventTarget.prototype as any;
+          const original = proto.addEventListener;
+          const patched = function (this: EventTarget, ...args: unknown[]) {
+            (window as any).zoneCalls++;
+            return original.apply(this, args);
+          };
+          (window as any).zoneCalls = 0;
+          (window as any).Zone = { __symbol__: sym };
+          if (fake) return void (proto[sym('addEventListener')] = patched);
+          Object.assign(patched, { [sym('OriginalDelegate')]: original });
+          proto[sym('addEventListener')] = original;
+          proto.addEventListener = patched;
+          const { toString } = Function.prototype;
+          Function.prototype.toString = function (this: any) {
+            return toString.call(this?.[sym('OriginalDelegate')] || this);
+          };
+        }, when === 'fake');
+      const start = () =>
+        page.evaluate(() => {
+          const w = window as any;
+          w.stop?.();
+          w.stop = w.rrweb.record({ emit: w.emit });
+        });
+      if (when !== 'after') {
+        await zone();
+        await page.addScriptTag({
+          path: path.resolve(__dirname, '../../dist/rrweb.umd.cjs'),
+        });
+      } else await start();
+      if (when === 'after') await zone();
+      await start();
+      await start();
+      expect(await page.evaluate(() => (window as any).zoneCalls)).toBe(0);
+      expect(
+        events.filter((e) => e.type === EventType.FullSnapshot).length,
+      ).toBeGreaterThan(1);
+    });
   }
 
   it('creates the same hidden iframes on a patched page and leaves none', async () => {
