@@ -908,4 +908,142 @@ describe('record canvas first frame', () => {
     expect(reads).not.toContain('frame:blockClass');
     expect(reads).toContain('frame:plain');
   });
+
+  const patchedAfterRecord = (patch: string, options: object) =>
+    page.evaluate(
+      async (patch, options) => {
+        const reads: string[] = [];
+        const proto = CanvasRenderingContext2D.prototype as any;
+        const { drawImage } = proto;
+        proto.drawImage = function (this: any, source: any, ...rest: any[]) {
+          if (source.isConnected && source.id) reads.push(source.id);
+          return drawImage.call(this, source, ...rest);
+        };
+        const bitmap = window.createImageBitmap;
+        window.createImageBitmap = ((source: any) => {
+          reads.push(`frame:${source.id}`);
+          return bitmap(source);
+        }) as typeof createImageBitmap;
+        const wait = () => new Promise((r) => setTimeout(r, 400));
+        performance.now = () => 0;
+        const { record } = (window as any).rrweb;
+        record({
+          emit: (window as any).emit,
+          recordCanvas: true,
+          sampling: { canvas: 4 },
+          dataURLOptions: {
+            type: 'image/webp',
+            quality: 0.4,
+            maxDimension: 480,
+          },
+          ...options,
+        });
+        await wait();
+        const [name, how] = patch.split(':');
+        const target: any =
+          name in Element.prototype ? Element.prototype : ShadowRoot.prototype;
+        if (how === 'delete') delete target[name];
+        else if (how) Object.defineProperty(target, name, { get: () => null });
+        const host = (parent: Node, html: string) => {
+          const el = parent.appendChild(document.createElement('div'));
+          el.attachShadow({ mode: 'open' }).innerHTML = html;
+          return el;
+        };
+        const add = (parent: Node, id: string) => {
+          const canvas = document.createElement('canvas');
+          Object.assign(canvas, { id, className: id });
+          canvas.getContext('2d')!.fillRect(0, 0, 10, 10);
+          return parent.appendChild(canvas);
+        };
+        const body = document.body;
+        add(body, 'plain');
+        add(host(body, '<slot></slot>'), 'slottedPlain');
+        add(host(body, '<div class="mask"><slot></slot></div>'), 'maskedSlot');
+        add(host(body, '<p class="rr-block"><slot></slot></p>'), 'blockedSlot');
+        const masked = body.appendChild(document.createElement('div'));
+        masked.className = 'mask';
+        add(host(masked, '<slot></slot>'), 'hostInMask');
+        await wait();
+        record.takeFullSnapshot();
+        await wait();
+        return reads;
+      },
+      patch,
+      options,
+    );
+
+  const leakPaths = {
+    blockSelector: {
+      blockSelector: '.ignore,canvas:is(.mask),:is(.mask) canvas',
+    },
+    maskSelector: { canvasOptions: { maskSelector: '.mask' } },
+  };
+  for (const [path, options] of Object.entries(leakPaths)) {
+    for (const patch of [
+      '',
+      'assignedSlot:null',
+      'assignedSlot:delete',
+      'shadowRoot:null',
+      'shadowRoot:delete',
+      'host:delete',
+      'mode:delete',
+    ]) {
+      it(`never reads a canvas slotted into masked or blocked content after record() (${path}, ${
+        patch || 'unpatched'
+      })`, async () => {
+        const reads = await patchedAfterRecord(patch, options);
+        const pictured = events
+          .flatMap((e) =>
+            e.type === EventType.FullSnapshot
+              ? canvasAttributes(e.data.node)
+              : [],
+          )
+          .filter((c: any) => c.rr_dataURL)
+          .map((c: any) => c.class);
+        const read = [...new Set(reads.map((r) => r.replace('frame:', '')))];
+        expect(pictured).toEqual(['plain', 'slottedPlain']);
+        expect(read.sort()).toEqual(['plain', 'slottedPlain']);
+        expect(reads).toContain('frame:slottedPlain');
+      });
+    }
+  }
+
+  it('creates the same hidden iframes on a patched page and leaves none', async () => {
+    const count = (patch: boolean) =>
+      page.evaluate((patch) => {
+        if (patch)
+          Object.defineProperty(Element.prototype, 'assignedSlot', {
+            get: () => null,
+          });
+        let added = 0;
+        new MutationObserver((records) =>
+          records.forEach((r) =>
+            r.addedNodes.forEach((n) => (added += +(n.nodeName === 'IFRAME'))),
+          ),
+        ).observe(document, { childList: true, subtree: true });
+        const canvas = document.createElement('canvas');
+        const el = document.body.appendChild(document.createElement('div'));
+        el.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>';
+        el.appendChild(canvas).getContext('2d')!.fillRect(0, 0, 10, 10);
+        (window as any).rrweb.record({
+          emit: (window as any).emit,
+          recordCanvas: true,
+          sampling: { canvas: 4 },
+        });
+        return new Promise<number[]>((r) =>
+          setTimeout(
+            () => r([added, document.querySelectorAll('iframe').length]),
+            400,
+          ),
+        );
+      }, patch);
+    expect(await count(false)).toEqual([0, 0]);
+    await page.reload();
+    await page.addScriptTag({
+      path: path.resolve(__dirname, '../../dist/rrweb.umd.cjs'),
+    });
+    const [created, left] = await count(true);
+    expect(created).toBeGreaterThan(0);
+    expect(left).toBe(0);
+  });
 });
