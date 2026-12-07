@@ -13,6 +13,8 @@ import type {
   CanvasWorkerResponse,
   canvasStatusCallback,
   canvasStatusPayload,
+  canvasWorkerCallback,
+  canvasWorkerPayload,
 } from '@rrweb/types';
 import { isBlocked } from '../../../utils';
 import { CanvasContext } from '@rrweb/types';
@@ -88,6 +90,7 @@ export class CanvasManager {
     dataURLOptions: DataURLOptions;
     canvasOptions?: CanvasOptions;
     statusCb?: canvasStatusCallback;
+    workerCb?: canvasWorkerCallback;
   }) {
     const {
       sampling = 'all',
@@ -116,6 +119,7 @@ export class CanvasManager {
         dataURLOptions,
         canvasOptions,
         statusCb: options.statusCb,
+        workerCb: options.workerCb,
       });
   }
 
@@ -146,9 +150,10 @@ export class CanvasManager {
       dataURLOptions: DataURLOptions;
       canvasOptions: CanvasOptions;
       statusCb?: canvasStatusCallback;
+      workerCb?: canvasWorkerCallback;
     },
   ) {
-    const { dataURLOptions, canvasOptions, statusCb } = options;
+    const { dataURLOptions, canvasOptions, statusCb, workerCb } = options;
     const {
       workerFactory,
       fallbackMaxFps = 1,
@@ -187,6 +192,18 @@ export class CanvasManager {
     let encoder: FrameEncoder | undefined;
     let stopped = false;
     let busy = false;
+    let snapshotTaken = false;
+    let fallback: canvasWorkerPayload['reason'] | undefined;
+    const reportFallback = () => {
+      if (!fallback || !snapshotTaken || stopped) return;
+      const reason = fallback;
+      fallback = undefined;
+      try {
+        workerCb?.({ status: 'main-thread', reason });
+      } catch (e) {
+        console.warn('Canvas main-thread report failed', e);
+      }
+    };
 
     const isNew = (id: number, reason?: canvasStatusPayload['reason']) =>
       (statuses.get(id) ?? 'readable') !== (reason ?? 'readable') ||
@@ -282,7 +299,9 @@ export class CanvasManager {
 
     let timeBetweenSnapshots = 1000 / fps;
     let worker: Worker | undefined;
-    const useMainThread = () => {
+    const useMainThread = (reason: canvasWorkerPayload['reason']) => {
+      if (encoder) return;
+      fallback = reason;
       worker?.terminate?.();
       worker = undefined;
       inFlight.clear();
@@ -291,6 +310,7 @@ export class CanvasManager {
       encoder = new FrameEncoder(win.document.createElement('canvas'));
       timeBetweenSnapshots =
         1000 / Math.min(fps, fallbackMaxFps > 0 ? fallbackMaxFps : 1);
+      reportFallback();
     };
     try {
       worker = workerFactory ? workerFactory() : new ImageBitmapDataURLWorker();
@@ -300,12 +320,14 @@ export class CanvasManager {
     if (typeof worker?.postMessage === 'function') {
       worker.onmessage = (e: MessageEvent<CanvasWorkerResponse>) =>
         onResponse(e.data);
-      worker.onerror = useMainThread;
+      worker.onerror = () => useMainThread('error');
     } else {
-      useMainThread();
+      useMainThread('unavailable');
     }
 
     this.onFullSnapshotCb = () => {
+      snapshotTaken = true;
+      reportFallback();
       resend = new Set(statuses.keys());
       stale = new Set(inFlight.keys());
       tooBig.clear();
@@ -412,7 +434,8 @@ export class CanvasManager {
                   true,
                 );
                 timeoutRounds.add(round);
-                if (timeoutRounds.size >= MAX_WORKER_TIMEOUTS) useMainThread();
+                if (timeoutRounds.size >= MAX_WORKER_TIMEOUTS)
+                  useMainThread('timeout');
               }, WORKER_TIMEOUT_MS),
             );
             continue;

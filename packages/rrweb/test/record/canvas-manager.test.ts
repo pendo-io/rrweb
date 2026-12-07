@@ -47,6 +47,7 @@ let rafs: FrameRequestCallback[];
 let worker: Record<string, any>;
 let mutationCb: ReturnType<typeof vi.fn>;
 let statusCb: ReturnType<typeof vi.fn>;
+let workerCb: ReturnType<typeof vi.fn>;
 let manager: CanvasManager;
 let nextId: number;
 
@@ -65,6 +66,7 @@ const start = (
     recordCanvas: true,
     mutationCb,
     statusCb,
+    workerCb,
     win: win as never,
     blockClass: 'rr-block',
     blockSelector: null,
@@ -159,6 +161,7 @@ beforeEach(() => {
   realEncoder.canvas = null;
   mutationCb = vi.fn();
   statusCb = vi.fn();
+  workerCb = vi.fn();
   document.body.innerHTML = '';
   mirror.reset();
 });
@@ -1215,6 +1218,133 @@ describe('CanvasManager slot checks', () => {
       expect(trace).toEqual(expected);
     },
   );
+});
+
+describe('CanvasManager main-thread report', () => {
+  const reports = () => workerCb.mock.calls.map(([p]) => p);
+  const timeOut = async (...times: number[]) => {
+    for (const time of times) {
+      vi.advanceTimersByTime(5000);
+      await tick(time);
+    }
+  };
+
+  it.each([
+    ['factory throws', throwing],
+    ['factory returns no worker', () => undefined],
+    ['factory returns an object without postMessage', () => ({})],
+    ['built-in worker has no postMessage', undefined],
+  ])(
+    'reports a start fallback once, after the first full snapshot (%s)',
+    async (_, workerFactory) => {
+      inlineWorker.mockImplementation(function () {
+        return {};
+      });
+      addCanvas();
+      start({ workerFactory: workerFactory as never });
+      await tick(1000, 2000);
+      expect(workerCb).not.toHaveBeenCalled();
+      manager.onFullSnapshot();
+      manager.onFullSnapshot();
+      await tick(3000);
+      expect(reports()).toEqual([
+        { status: 'main-thread', reason: 'unavailable' },
+      ]);
+      expect(encoder.encode).toHaveBeenCalled();
+    },
+  );
+
+  it('reports a worker error once, right away after the first full snapshot', async () => {
+    addCanvas();
+    start();
+    manager.onFullSnapshot();
+    await tick(1000);
+    worker.onerror(new Event('error'));
+    expect(reports()).toEqual([{ status: 'main-thread', reason: 'error' }]);
+    worker.onerror(new Event('error'));
+    manager.onFullSnapshot();
+    expect(workerCb).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds a worker error from before the first full snapshot until it', () => {
+    start();
+    worker.onerror(new Event('error'));
+    expect(workerCb).not.toHaveBeenCalled();
+    manager.onFullSnapshot();
+    expect(reports()).toEqual([{ status: 'main-thread', reason: 'error' }]);
+  });
+
+  it('reports the switch after 3 timeouts once, with no picture data', async () => {
+    addCanvas();
+    start();
+    manager.onFullSnapshot();
+    await tick(1000);
+    await timeOut(1500, 2000);
+    expect(workerCb).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(5000);
+    expect(workerCb.mock.calls).toEqual([
+      [{ status: 'main-thread', reason: 'timeout' }],
+    ]);
+    worker.onerror(new Event('error'));
+    manager.onFullSnapshot();
+    await tick(3000, 4000);
+    expect(workerCb).toHaveBeenCalledTimes(1);
+    expect(encoder.encode).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports nothing while the worker replies, or after 2 timeouts and a reply', async () => {
+    addCanvas();
+    start();
+    manager.onFullSnapshot();
+    for (let t = 1000; t <= 10000; t += 500) {
+      await tick(t);
+      reply({ ...FRAME, width: 100, height: 50 });
+    }
+    manager.onFullSnapshot();
+    await timeOut(10500, 11000);
+    reply({ ...FRAME, width: 100, height: 50 });
+    await tick(11500);
+    await timeOut(12000, 12500);
+    expect(workerCb).not.toHaveBeenCalled();
+    expect(worker.terminate).not.toHaveBeenCalled();
+    expect(mutationCb).toHaveBeenCalledTimes(20);
+  });
+
+  it('keeps the full snapshot going and reports once when the report throws', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    workerCb.mockImplementation(throwing);
+    start({ workerFactory: throwing });
+    expect(() => manager.onFullSnapshot()).not.toThrow();
+    expect(encoder.reset).toHaveBeenCalledTimes(1);
+    manager.onFullSnapshot();
+    expect(workerCb).toHaveBeenCalledTimes(1);
+    expect(encoder.reset).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('does not repeat a timeout report that threw on the next full snapshot', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    workerCb.mockImplementation(throwing);
+    addCanvas();
+    start();
+    manager.onFullSnapshot();
+    await tick(1000);
+    await timeOut(1500, 2000);
+    expect(() => vi.advanceTimersByTime(5000)).not.toThrow();
+    expect(() => manager.onFullSnapshot()).not.toThrow();
+    expect(workerCb).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('reports nothing once stopped', async () => {
+    start();
+    manager.onFullSnapshot();
+    manager.stop();
+    worker.onerror(new Event('error'));
+    expect(workerCb).not.toHaveBeenCalled();
+  });
 });
 
 describe('WebGL context tagger', () => {
