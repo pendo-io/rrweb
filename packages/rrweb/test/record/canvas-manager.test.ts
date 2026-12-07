@@ -1,7 +1,11 @@
 /**
  * @vitest-environment jsdom
  */
-import { createMirror } from 'rrweb-snapshot';
+import {
+  createMirror,
+  isCanvasBlockedInShadow,
+  isCanvasMasked,
+} from 'rrweb-snapshot';
 import { vi } from 'vitest';
 import { CanvasManager } from '../../src/record/observers/canvas/canvas-manager';
 import type { CanvasOptions } from '../../src/types';
@@ -21,6 +25,14 @@ vi.mock('../../src/record/workers/frame-encoder', async (importActual) => {
       const { canvas } = realEncoder;
       return canvas ? new actual.FrameEncoder(canvas as never) : encoder;
     },
+  };
+});
+vi.mock('rrweb-snapshot', async (importActual) => {
+  const actual = await importActual<typeof import('rrweb-snapshot')>();
+  return {
+    ...actual,
+    isCanvasBlockedInShadow: vi.fn(actual.isCanvasBlockedInShadow),
+    isCanvasMasked: vi.fn(actual.isCanvasMasked),
   };
 });
 vi.mock(
@@ -44,12 +56,16 @@ const addCanvas = (width = 100, height = 50, id = nextId++) => {
   if (id !== -1) mirror.add(canvas, { id } as never);
   return canvas;
 };
-const start = (canvasOptions?: CanvasOptions, sampling = 2) => {
+const start = (
+  canvasOptions?: CanvasOptions,
+  sampling = 2,
+  win: unknown = window,
+) => {
   manager = new CanvasManager({
     recordCanvas: true,
     mutationCb,
     statusCb,
-    win: window as never,
+    win: win as never,
     blockClass: 'rr-block',
     blockSelector: null,
     mirror,
@@ -1040,6 +1056,165 @@ describe('CanvasManager worker timeout', () => {
     await startEncoding({ workerFactory: throwing, maxFrameBytes: 4 });
     expect([mutationCb.mock.calls, sent()]).toEqual([[], ['1 encode-error']]);
   });
+});
+
+describe('CanvasManager slot checks', () => {
+  const host = (html: string) => {
+    const el = document.body.appendChild(document.createElement('div'));
+    el.attachShadow({ mode: 'open' }).innerHTML = html;
+    return el;
+  };
+  const slot = (className = '') =>
+    host(`<div class="${className}"><slot></slot></div>`);
+  const addTo = (parent: Node) => parent.appendChild(addCanvas());
+  const ids = (calls: unknown[][]) =>
+    calls.map(([c]) => mirror.getId(c as HTMLCanvasElement));
+  const reads = () => ids(vi.mocked(createImageBitmap).mock.calls);
+  const trace: string[] = [];
+  const step = async (t: number) => {
+    vi.mocked(createImageBitmap).mockClear();
+    statusCb.mockClear();
+    await tick(t);
+    trace.push(`${reads()} | ${sent()}`);
+  };
+  beforeEach(() => (trace.length = 0));
+
+  it('checks only canvases that hold or take a slot once their status is sent', async () => {
+    const plain = slot();
+    for (let i = 0; i < 8; i++) addTo(plain);
+    const masked = slot('mask');
+    addTo(masked);
+    addTo(masked);
+    start({ maxCanvases: 3, maskSelector: '.mask', workerFactory: throwing });
+    const checks: number[][] = [];
+    for (const t of [1000, 2000, 3000]) {
+      if (t === 3000) manager.onFullSnapshot();
+      vi.mocked(isCanvasBlockedInShadow).mockClear();
+      vi.mocked(isCanvasMasked).mockClear();
+      await step(t);
+      checks.push(ids(vi.mocked(isCanvasBlockedInShadow).mock.calls));
+      expect(ids(vi.mocked(isCanvasMasked).mock.calls)).toEqual(checks.at(-1));
+    }
+    const all = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    expect(checks).toEqual([all, [1, 2, 3, 9, 10], all]);
+    const limits = '4 limit,5 limit,6 limit,7 limit,8 limit';
+    expect(trace).toEqual([
+      `1,2,3 | ${limits}`,
+      '1,2,3 | ',
+      `1,2,3 | ${limits}`,
+    ]);
+  });
+
+  it('samples and reports a mixed page as before', async () => {
+    const blocked = slot('rr-block');
+    const mask = document.body.appendChild(document.createElement('div'));
+    mask.className = 'mask';
+    const nested = host('<div><slot></slot></div>');
+    nested.shadowRoot!.firstElementChild!.attachShadow({
+      mode: 'open',
+    }).innerHTML = '<p class="rr-block"><slot></slot></p>';
+    const moving = host(
+      '<slot name="open"></slot><div class="rr-block"><slot name="hidden"></slot></div>',
+    );
+    const first = addCanvas();
+    addCanvas().className = 'rr-block';
+    addTo(mask);
+    addTo(slot());
+    addTo(blocked);
+    addTo(slot('mask'));
+    addTo(nested);
+    addTo(host('<div></div>').shadowRoot!);
+    const [ten, eleven] = [addCanvas(), addCanvas(), addCanvas()].slice(1);
+    const twelve = Object.assign(addTo(moving), { slot: 'open' });
+    start({ maxCanvases: 3, maskSelector: '.mask', workerFactory: throwing });
+    await step(1000);
+    blocked.appendChild(first);
+    await step(2000);
+    twelve.slot = 'hidden';
+    ten.remove();
+    eleven.remove();
+    await step(3000);
+    twelve.slot = 'open';
+    await step(4000);
+    document.body.appendChild(first);
+    await step(5000);
+    manager.onFullSnapshot();
+    await step(6000);
+    expect(trace).toEqual([
+      '12,1,4 | 9 limit,10 limit,11 limit',
+      '12,4,9 | 9 readable',
+      '4,9 | ',
+      '4,9,12 | ',
+      '4,9,12 | 1 limit',
+      '12,4,9 | 1 limit',
+    ]);
+  });
+
+  it('sends limit once for a left-out canvas that moves into a blocked slot and back', async () => {
+    const blocked = slot('rr-block');
+    const left = [addCanvas(), addCanvas()][1];
+    start({ maxCanvases: 1, workerFactory: throwing });
+    await step(1000);
+    blocked.appendChild(left);
+    await step(2000);
+    document.body.appendChild(left);
+    await step(3000);
+    expect(trace).toEqual(['1 | 2 limit', '1 | ', '1 | ']);
+  });
+
+  it('never reads a left-out canvas that moved into a blocked slot when a slot frees', async () => {
+    const blocked = slot('rr-block');
+    const [first, left] = [addCanvas(), addCanvas()];
+    start({ maxCanvases: 1, workerFactory: throwing });
+    await step(1000);
+    blocked.appendChild(left);
+    first.remove();
+    await step(2000);
+    expect(trace).toEqual(['1 | 2 limit', ' | ']);
+  });
+
+  it('forgets the tainted status of a left-out canvas in a blocked slot', async () => {
+    const blocked = slot('rr-block');
+    const tainted = [addCanvas(), addCanvas()][0];
+    taint(tainted);
+    start({ maxCanvases: 1, workerFactory: throwing });
+    await step(1000);
+    await step(2000);
+    blocked.appendChild(tainted);
+    await step(3000);
+    document.body.prepend(tainted);
+    await step(4000);
+    manager.onFullSnapshot();
+    await step(5000);
+    expect(trace).toEqual([
+      '1 | 2 limit,1 tainted',
+      '2 | 2 readable',
+      '2 | ',
+      '2 | 1 limit',
+      '1 | 2 limit,1 tainted',
+    ]);
+  });
+
+  it.each([
+    ['mask', [' | ', ' | ']],
+    ['', ['1 | 2 limit,3 limit', '1 | ']],
+  ])(
+    'iframe recorder in a div with class "%s"',
+    async (className, expected) => {
+      const wrap = document.body.appendChild(document.createElement('div'));
+      wrap.className = className;
+      const frame = wrap.appendChild(document.createElement('iframe'));
+      for (let i = 0; i < 3; i++) addTo(frame.contentDocument!.body);
+      start(
+        { maxCanvases: 1, maskSelector: '.mask', workerFactory: throwing },
+        2,
+        frame.contentWindow,
+      );
+      await step(1000);
+      await step(2000);
+      expect(trace).toEqual(expected);
+    },
+  );
 });
 
 describe('WebGL context tagger', () => {
