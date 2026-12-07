@@ -1,4 +1,9 @@
-import { isCanvasBlockedInShadow, isCanvasMasked } from 'rrweb-snapshot';
+import dom, { mutationObserverCtor } from '@rrweb/utils';
+import {
+  isCanvasBlockedInShadow,
+  isCanvasMasked,
+  isShadowRoot,
+} from 'rrweb-snapshot';
 import type { ICanvas, Mirror } from 'rrweb-snapshot';
 import type {
   blockClass,
@@ -28,6 +33,7 @@ import type { CanvasOptions } from '../../../types';
 const DEFAULT_MAX_CANVASES = 5;
 const WORKER_TIMEOUT_MS = 5000;
 const MAX_WORKER_TIMEOUTS = 3;
+const HIDDEN_RECHECK_MS = 2000;
 
 export type RafStamps = { latestId: number; invokeId: number | null };
 
@@ -331,6 +337,7 @@ export class CanvasManager {
       resend = new Set(statuses.keys());
       stale = new Set(inFlight.keys());
       tooBig.clear();
+      unwatch();
       keepObserved = false;
       worker ? worker.postMessage({ kind: 'reset' }) : encoder?.reset();
     };
@@ -348,18 +355,89 @@ export class CanvasManager {
       return matchedCanvas;
     };
 
+    const hidden: Map<number, number> = new Map();
+    let watched: WeakSet<Node> = new WeakSet();
+    let onPath: WeakSet<Node> = new WeakSet();
+    const forgetHidden = () => {
+      hidden.clear();
+      onPath = new WeakSet();
+    };
+    const unwatch = () => {
+      forgetHidden();
+      watched = new WeakSet();
+      watcher.disconnect();
+    };
+    const selectors = `${blockSelector || ''} ${this.maskSelector || ''}`;
+    const simple = !/[:+~|\\]/.test(selectors);
+    const moves = (n: Node) =>
+      n.nodeType === 1 &&
+      (/^(canvas|slot|iframe)$/i.test(n.nodeName) ||
+        !!dom.querySelector(n as Element, 'canvas,slot,iframe'));
+    const relevant = (records: MutationRecord[]) =>
+      records.some(
+        (r) =>
+          !simple ||
+          (r.type === 'attributes'
+            ? onPath.has(r.target) || r.target.nodeName === 'SLOT'
+            : Array.from(r.addedNodes).some(moves)) ||
+          Array.from(r.removedNodes).some(moves),
+      );
+    const watcher = new (mutationObserverCtor()[0] as typeof MutationObserver)(
+      (records) => relevant(records) && forgetHidden(),
+    );
+    const attributeFilter = !simple
+      ? undefined
+      : ['class', 'id', 'slot', 'name'].concat(
+          (selectors.match(/\[\s*[^\s~|^$*=\]]+/g) || []).map((a) =>
+            a.slice(1).trim().toLowerCase(),
+          ),
+        );
+    const observe = (root: Node | null) => {
+      if (!root || watched.has(root)) return;
+      watched.add(root);
+      watcher.observe(root, {
+        attributes: true,
+        attributeFilter,
+        childList: true,
+        subtree: true,
+      });
+    };
+    const watch = (canvas: Element) => {
+      for (let el: Element | null = canvas; el; ) {
+        const parent = dom.parentNode(el);
+        onPath.add(el);
+        if (parent && !dom.parentNode(parent)) observe(parent);
+        el =
+          dom.assignedSlot(el) ||
+          (parent && isShadowRoot(parent)
+            ? dom.host(parent)
+            : dom.parentElement(el) ||
+              (parent as Document | null)?.defaultView?.frameElement ||
+              null);
+      }
+    };
+
     const isShown = (id: number) => {
       const canvas = canvases.get(id)!;
+      const checked = hidden.get(id);
       if (
-        !isCanvasBlockedInShadow(canvas, blockClass, blockSelector) &&
-        !isCanvasMasked(canvas, this.maskSelector)
-      )
-        return true;
+        checked === undefined ||
+        lastSnapshotTime - checked > HIDDEN_RECHECK_MS
+      ) {
+        if (
+          !isCanvasBlockedInShadow(canvas, blockClass, blockSelector) &&
+          !isCanvasMasked(canvas, this.maskSelector)
+        )
+          return true;
+        if (checked === undefined) watch(canvas);
+        hidden.set(id, lastSnapshotTime);
+      }
       canvases.delete(id);
       return false;
     };
 
     const snapshotCanvases = async () => {
+      if (relevant(watcher.takeRecords())) forgetHidden();
       canvases = new Map();
       for (const canvas of getCanvas()) {
         const id = this.mirror.getId(canvas);
@@ -490,6 +568,7 @@ export class CanvasManager {
       clearTimeout(startTimeout);
       cancelAnimationFrame(rafId);
       clearTimers();
+      unwatch();
       worker?.terminate?.();
     };
   }
