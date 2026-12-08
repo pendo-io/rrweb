@@ -184,6 +184,55 @@ describe('FrameEncoder', () => {
     });
     expect(await run(1, 'a')).toMatchObject({ status: 'frame' });
   });
+
+  describe('maxBytes', () => {
+    const shrink = (id: number, label: string, maxBytes?: number) =>
+      encoder.encode(id, { label } as never, 100, 100, WEBP, false, maxBytes);
+    beforeEach(() => {
+      canvas.convertToBlob = async (o) => {
+        canvas.encodes.push(o);
+        const { width: w, height: h, pixels } = canvas;
+        const body = `${w}x${h}:${pixels}`.padEnd(w * h, '.');
+        return new Blob([body], { type: 'image/webp' });
+      };
+    });
+
+    it('encodes a frame over maxBytes again smaller until it fits', async () => {
+      const frame = await shrink(1, 'a', 5000);
+      expect(text(frame).split('.')[0]).toBe('55x55:a');
+      expect(frame).toMatchObject({ type: 'image/webp', width: 100 });
+      expect(await shrink(1, 'a', 5000)).toEqual({
+        id: 1,
+        status: 'unchanged',
+      });
+      expect(canvas.encodes.length).toBe(4);
+    });
+
+    it('stops after two smaller encodes', async () => {
+      const frame = await shrink(1, 'a', 4);
+      expect(text(frame).split('.')[0]).toBe('1x1:a');
+      expect(canvas.encodes.length).toBe(4);
+    });
+
+    it('lets a canvas try again when a smaller encode fails', async () => {
+      const ok = canvas.convertToBlob;
+      let calls = 0;
+      canvas.convertToBlob = async (o) => {
+        if (++calls === 3) throw new Error();
+        return ok(o);
+      };
+      expect(await shrink(1, 'a', 5000)).toEqual(ERROR);
+      expect(await shrink(1, 'a', 5000)).toMatchObject({ status: 'frame' });
+    });
+
+    it.each([undefined, Infinity, 13336, 0, -1, NaN])(
+      'keeps one encode for %s',
+      async (max) => {
+        expect(text(await shrink(1, 'a', max)).length).toBe(10000);
+        expect(canvas.encodes.length).toBe(2);
+      },
+    );
+  });
 });
 
 describe('canvas worker', () => {

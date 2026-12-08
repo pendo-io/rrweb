@@ -1612,6 +1612,112 @@ describe('CanvasManager main-thread report', () => {
   });
 });
 
+describe('CanvasManager dropped frames', () => {
+  const VALID = { ...FRAME, width: 100, height: 50 };
+  const drop = ({ id }) => manager.frameDropped(id);
+  const forgets = () =>
+    worker.postMessage.mock.calls.filter(([m]) => m.kind === 'forget');
+
+  it('sends the latest picture of a static canvas again until it is kept', async () => {
+    useRealEncoder(['a', 'a', 'a', 'a', 'a']);
+    addCanvas();
+    start();
+    mutationCb.mockImplementationOnce(drop).mockImplementationOnce(drop);
+    await tick(1000, 2000, 3000, 4000, 5000);
+    expect(drawnPixels()).toEqual(['a', 'a', 'a']);
+  });
+
+  it('asks the worker to forget a dropped canvas', async () => {
+    addCanvas();
+    start();
+    await tick(1000);
+    mutationCb.mockImplementation(drop);
+    reply(VALID);
+    expect(worker.postMessage).toHaveBeenLastCalledWith({
+      kind: 'forget',
+      id: 1,
+    });
+  });
+
+  it('samples dropped canvases first, in the order they were dropped', async () => {
+    [1, 2, 3].forEach(() => addCanvas());
+    start();
+    await tick(1000);
+    mutationCb.mockImplementation((m) => m.id !== 1 && drop(m));
+    [3, 2, 1].forEach((id) => reply({ ...VALID, id }));
+    await tick(1500);
+    [2, 3, 1].forEach((id) => reply({ ...VALID, id }));
+    await tick(2000);
+    expect(encodedIds()).toEqual([1, 2, 3, 3, 2, 1, 2, 3, 1]);
+  });
+
+  it('shares a one-frame budget per sample between changing canvases', async () => {
+    [1, 2, 3].forEach(() => addCanvas());
+    const kept: number[] = [];
+    let full = false;
+    mutationCb.mockImplementation((m) =>
+      full ? drop(m) : ((full = true), kept.push(m.id)),
+    );
+    start({ workerFactory: throwing });
+    for (let t = 1000; t <= 6000; t += 1000) {
+      full = false;
+      await tick(t);
+    }
+    expect(kept).toEqual([1, 2, 3, 1, 2, 3]);
+    expect(encoder.forget).toHaveBeenCalledWith(2);
+  });
+
+  it('forgets the drop of a canvas that leaves the page', async () => {
+    const [first] = [addCanvas(), addCanvas()];
+    start();
+    await tick(1000);
+    mutationCb.mockImplementation(drop);
+    reply(VALID);
+    reply({ id: 2, status: 'unchanged' });
+    first.remove();
+    await tick(1500);
+    reply({ id: 2, status: 'unchanged' });
+    document.body.appendChild(first);
+    await tick(2000);
+    expect(encodedIds()).toEqual([1, 2, 2, 2, 1]);
+  });
+
+  it('ignores drops of canvases it does not sample, after stop and without image sampling', async () => {
+    [1, 2].forEach(() => addCanvas());
+    start({ maxCanvases: 1 });
+    await tick(1000);
+    manager.frameDropped(2);
+    manager.frameDropped(9);
+    manager.stop();
+    manager.frameDropped(1);
+    expect(forgets()).toEqual([]);
+    manager = new CanvasManager({
+      recordCanvas: false,
+      mutationCb,
+      win: window as never,
+      blockClass: 'rr-block',
+      blockSelector: null,
+      mirror,
+      dataURLOptions: {},
+    });
+    expect(() => manager.frameDropped(1)).not.toThrow();
+  });
+
+  it('sends maxFrameBytes with each encode request', async () => {
+    const managers = [{ maxFrameBytes: 8 }, {}].map((o) => (start(o), manager));
+    addCanvas();
+    await tick(1000);
+    expect(worker.postMessage.mock.calls.map(([m]) => m.maxBytes)).toEqual([
+      8,
+      Infinity,
+    ]);
+    managers.forEach((m) => m.reset());
+    start({ workerFactory: throwing, maxFrameBytes: 8 });
+    await tick(2000);
+    expect(encoder.encode.mock.calls[0][6]).toBe(8);
+  });
+});
+
 describe('WebGL context tagger', () => {
   const GL1 = ['clear', 'drawArrays', 'drawElements'];
   const GL2 = [

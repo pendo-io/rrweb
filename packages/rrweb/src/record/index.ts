@@ -708,6 +708,11 @@ record.stopCanvas = () => {
   canvasManager?.stop();
 };
 
+/** Call when `emit` drops a canvas frame that could fit later; set `canvasOptions.maxFrameBytes` with it. Goes to the recorder started last. */
+record.canvasFrameDropped = (id: number) => {
+  canvasManager?.frameDropped(id);
+};
+
 record.mirror = mirror;
 
 record.supportsCanvasMaskSelector = true;

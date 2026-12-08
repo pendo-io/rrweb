@@ -4,6 +4,7 @@ import type { CanvasWorkerResponse, DataURLOptions } from '@rrweb/types';
 const WEBP = 'image/webp';
 const PNG = 'image/png';
 export const ALLOWED_TYPES: readonly string[] = [WEBP, 'image/jpeg', PNG];
+const MAX_SHRINKS = 2;
 
 export type FrameCanvas = {
   width: number;
@@ -45,18 +46,20 @@ export class FrameEncoder {
     height: number,
     { type, quality: q, maxDimension }: DataURLOptions = {},
     skipBlank = false,
+    maxBytes = Infinity,
   ): Promise<CanvasWorkerResponse> {
     const previous = this.queue;
     let done: () => void;
     this.queue = new Promise((resolve) => (done = resolve));
     await previous;
+    if (!(maxBytes > 0)) maxBytes = Infinity;
     try {
       if (!isSize(width) || !isSize(height)) throw new RangeError('size');
       const quality =
         typeof q === 'number' && Number.isFinite(q)
           ? Math.min(1, Math.max(0, q))
           : undefined;
-      const size = fitToMaxDimension(width, height, maxDimension);
+      let size = fitToMaxDimension(width, height, maxDimension);
       this.canvas.width = size.width;
       this.canvas.height = size.height;
       const ctx = this.canvas.getContext('2d');
@@ -81,8 +84,25 @@ export class FrameEncoder {
       if (this.lastBase64.get(id) === base64) {
         return { id, status: 'unchanged' };
       }
+      let [out, data] = [blob, base64];
+      for (let i = 0; i < MAX_SHRINKS && data.length > maxBytes; i++) {
+        const scale = Math.sqrt(maxBytes / data.length) * 0.9;
+        size = fitToMaxDimension(size.width * scale, size.height * scale);
+        this.canvas.width = size.width;
+        this.canvas.height = size.height;
+        ctx.drawImage(source, 0, 0, size.width, size.height);
+        out = await this.toBlob(type, quality);
+        data = encode(await out.arrayBuffer());
+      }
       this.lastBase64.set(id, base64);
-      return { id, status: 'frame', type: blob.type, base64, width, height };
+      return {
+        id,
+        status: 'frame',
+        type: out.type,
+        base64: data,
+        width,
+        height,
+      };
     } catch (e) {
       const reason =
         (e as Error)?.name === 'SecurityError' ? 'tainted' : 'encode-error';
