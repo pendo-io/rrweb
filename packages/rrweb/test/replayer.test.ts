@@ -31,6 +31,11 @@ import {
   emptyReplaceSyncEvents,
   emptyReplaceEvents,
 } from './events/adopted-style-sheet-empty-replace';
+import {
+  missingSheetEvents,
+  lateSheetEvents,
+  noMissingSheetEvents,
+} from './events/adopted-style-sheet-retry';
 import nestedStyleDeclarationEvents from './events/nested-style-declaration';
 import styleDeclarationMissingRuleEvents from './events/style-declaration-missing-rule';
 import documentReplacementEvents from './events/document-replacement';
@@ -1346,6 +1351,141 @@ describe('replayer', function () {
         document.adoptedStyleSheets.length === 1 &&
         document.adoptedStyleSheets[0].cssRules.length === 0,
     );
+  });
+
+  describe('adopted stylesheet retry signal', () => {
+    const listen = (events: unknown, start: string) => `
+      events = ${JSON.stringify(events)};
+      const { Replayer, ReplayerEvents } = rrweb;
+      var replayer = new Replayer(events);
+      var marker = null;
+      var signals = [];
+      replayer.on(ReplayerEvents.AdoptedStyleSheetsRetry, ({ id, target }) => {
+        const root = target.shadowRoot || target;
+        signals.push({
+          id,
+          node: target === replayer.getMirror().getNode(id),
+          sheets: root.adoptedStyleSheets.length,
+        });
+        if (!target.shadowRoot) return;
+        if (!marker) {
+          marker = new target.ownerDocument.defaultView.CSSStyleSheet();
+          marker.insertRule('span { color: rgb(1, 2, 3); }');
+        }
+        root.adoptedStyleSheets = [...root.adoptedStyleSheets, marker];
+      });
+      ${start};
+    `;
+    const spanColor = () =>
+      page.evaluate(
+        `replayer.iframe.contentWindow.getComputedStyle(replayer.iframe.contentDocument.querySelector('#host').shadowRoot.querySelector('span')).color`,
+      );
+    type Signal = { id: number; node: boolean; sheets: number };
+    const signals = () => page.evaluate('signals') as Promise<Signal[]>;
+    const expectEveryRetry = async () => {
+      await page.waitForFunction('signals.length >= 20', { timeout: 8000 });
+      await page.waitForTimeout(1200);
+      const all = await signals();
+      expect(all.filter((signal) => signal.id === 5)).toEqual(
+        Array(10).fill({ id: 5, node: true, sheets: 1 }),
+      );
+      expect(all.filter((signal) => signal.id === 1)).toEqual(
+        Array(10).fill({ id: 1, node: true, sheets: 1 }),
+      );
+      expect(all).toHaveLength(20);
+      expect(await spanColor()).toEqual('rgb(1, 2, 3)');
+    };
+
+    it('signals every retry of a shadow root and a document', async () => {
+      await page.evaluate(listen(missingSheetEvents, 'replayer.play()'));
+      await expectEveryRetry();
+    }, 15_000);
+
+    it('signals every retry after a seek', async () => {
+      await page.evaluate(listen(missingSheetEvents, 'replayer.pause(500)'));
+      await expectEveryRetry();
+    }, 15_000);
+
+    it('stops signalling once the missing sheet arrives', async () => {
+      await page.evaluate(listen(lateSheetEvents, 'replayer.play()'));
+      await page.waitForTimeout(1500);
+      const all = await signals();
+      expect(all.length).toBeGreaterThan(0);
+      expect(all.length).toBeLessThan(10);
+      expect(all.every((signal) => signal.id === 5 && signal.node)).toBe(true);
+      expect(all[all.length - 1].sheets).toEqual(2);
+      await page.waitForTimeout(1000);
+      expect(await signals()).toHaveLength(all.length);
+      expect(await spanColor()).toEqual('rgb(1, 2, 3)');
+    });
+
+    it('keeps retrying when a listener throws', async () => {
+      await page.evaluate(
+        listen(
+          lateSheetEvents,
+          `replayer.on(ReplayerEvents.AdoptedStyleSheetsRetry, () => {
+            throw new Error('listener');
+          });
+          replayer.play()`,
+        ),
+      );
+      await page.waitForTimeout(1500);
+      const all = await signals();
+      expect(all[all.length - 1].sheets).toEqual(2);
+      expect(
+        await page.evaluate(
+          `replayer.iframe.contentDocument.querySelector('#host').shadowRoot.adoptedStyleSheets.length`,
+        ),
+      ).toEqual(3);
+    });
+
+    it('signals only the live host after a seek back', async () => {
+      await page.evaluate(
+        listen(
+          missingSheetEvents,
+          `replayer.play();
+          setTimeout(() => {
+            seekAt = signals.length;
+            replayer.play(0);
+          }, 600)`,
+        ),
+      );
+      await page.waitForTimeout(2500);
+      const all = await signals();
+      expect(all.length).toBeGreaterThan(await page.evaluate('seekAt'));
+      expect(all.every((signal) => signal.node)).toBe(true);
+    });
+
+    it('stops signalling after destroy', async () => {
+      await page.evaluate(
+        listen(
+          missingSheetEvents,
+          `replayer.play();
+          setTimeout(() => {
+            destroyAt = signals.length;
+            replayer.destroy();
+          }, 600)`,
+        ),
+      );
+      await page.waitForTimeout(2000);
+      expect(await page.evaluate('destroyAt')).toBeGreaterThan(0);
+      expect(await signals()).toHaveLength(await page.evaluate('destroyAt'));
+    });
+
+    it('does not signal when no sheet is missing', async () => {
+      await page.evaluate(listen(noMissingSheetEvents, 'replayer.play()'));
+      await page.waitForTimeout(800);
+      expect(await signals()).toEqual([]);
+      expect(
+        await page.evaluate(`
+          const doc = replayer.iframe.contentDocument;
+          [
+            doc.querySelector('#host').shadowRoot.adoptedStyleSheets.length,
+            doc.adoptedStyleSheets.length,
+          ];
+        `),
+      ).toEqual([2, 1]);
+    });
   });
 
   it('can replay StyleDeclaration events on nested CSS rules inside @media', async () => {

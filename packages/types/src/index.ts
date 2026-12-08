@@ -809,6 +809,7 @@ export enum ReplayerEvents {
   StateChange = 'state-change',
   PlayBack = 'play-back',
   Destroy = 'destroy',
+  AdoptedStyleSheetsRetry = 'adopted-style-sheets-retry',
 }
 
 export type KeepIframeSrcFn = (src: string) => boolean;
