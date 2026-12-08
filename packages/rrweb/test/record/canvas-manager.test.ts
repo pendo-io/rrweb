@@ -6,6 +6,7 @@ import {
   isCanvasBlockedInShadow,
   isCanvasMasked,
 } from 'rrweb-snapshot';
+import { mutationObserverCtor } from '@rrweb/utils';
 import { vi } from 'vitest';
 import { CanvasManager } from '../../src/record/observers/canvas/canvas-manager';
 import type { CanvasOptions } from '../../src/types';
@@ -1099,13 +1100,261 @@ describe('CanvasManager slot checks', () => {
       expect(ids(vi.mocked(isCanvasMasked).mock.calls)).toEqual(checks.at(-1));
     }
     const all = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    expect(checks).toEqual([all, [1, 2, 3, 9, 10], all]);
+    expect(checks).toEqual([all, [1, 2, 3], all]);
     const limits = '4 limit,5 limit,6 limit,7 limit,8 limit';
     expect(trace).toEqual([
       `1,2,3 | ${limits}`,
       '1,2,3 | ',
       `1,2,3 | ${limits}`,
     ]);
+  });
+
+  const walked = async (t: number) => {
+    vi.mocked(isCanvasBlockedInShadow).mockClear();
+    await step(t);
+    return ids(vi.mocked(isCanvasBlockedInShadow).mock.calls);
+  };
+  const nestedBlocked = () => {
+    const outer = host('<div><slot></slot></div>');
+    const inner = outer.shadowRoot!.firstElementChild!.attachShadow({
+      mode: 'open',
+    });
+    inner.innerHTML = '<p class="rr-block"><slot></slot></p>';
+    return [outer, inner.firstElementChild!] as const;
+  };
+  const wrapper = (className: string) =>
+    Object.assign(document.body.appendChild(document.createElement('div')), {
+      className,
+    });
+
+  it('walks hidden left-out canvases once until the DOM changes or a full snapshot', async () => {
+    addCanvas();
+    addTo(slot('rr-block'));
+    addTo(slot('mask'));
+    addTo(wrapper('mask'));
+    addTo(nestedBlocked()[0]);
+    addCanvas();
+    start({ maxCanvases: 1, maskSelector: '.mask', workerFactory: throwing });
+    const walks = [await walked(1000), await walked(2000), await walked(3000)];
+    manager.onFullSnapshot();
+    walks.push(await walked(4000));
+    document.body.appendChild(document.createElement('p'));
+    await Promise.resolve();
+    walks.push(await walked(5000));
+    document.body.appendChild(document.createElement('slot'));
+    await Promise.resolve();
+    walks.push(await walked(6000), await walked(7000));
+    const all = [1, 2, 3, 4, 5, 6];
+    expect(walks).toEqual([all, [1], [1], all, [1], [1, 2, 3, 4, 5], [1]]);
+    expect(trace).toEqual([
+      '1 | 6 limit',
+      '1 | ',
+      '1 | ',
+      '1 | 6 limit',
+      '1 | ',
+      '1 | ',
+      '1 | ',
+    ]);
+  });
+
+  it.each<[string, () => () => unknown]>([
+    [
+      'mask class removed from a light wrapper',
+      () => {
+        const wrap = wrapper('mask');
+        addTo(wrap);
+        return () => (wrap.className = '');
+      },
+    ],
+    [
+      'block class removed inside the shadow root',
+      () => {
+        const blocked = slot('rr-block');
+        addTo(blocked);
+        return () => (blocked.shadowRoot!.firstElementChild!.className = '');
+      },
+    ],
+    [
+      'block class removed in a nested shadow root',
+      () => {
+        const [outer, p] = nestedBlocked();
+        addTo(outer);
+        return () => (p.className = '');
+      },
+    ],
+    [
+      'blocked slot replaced inside the shadow root',
+      () => {
+        const blocked = slot('rr-block');
+        addTo(blocked);
+        return () => (blocked.shadowRoot!.innerHTML = '<slot></slot>');
+      },
+    ],
+    [
+      'canvas assigned to an open slot',
+      () => {
+        const moving = host(
+          '<slot name="open"></slot><div class="rr-block"><slot name="hidden"></slot></div>',
+        );
+        const canvas = Object.assign(addTo(moving), { slot: 'hidden' });
+        return () => (canvas.slot = 'open');
+      },
+    ],
+    [
+      'blocked slot removed before an open one',
+      () => {
+        const shadow = host(
+          '<div class="rr-block"><slot></slot></div><slot></slot>',
+        ).shadowRoot!;
+        addTo(shadow.host);
+        return () => shadow.firstElementChild!.remove();
+      },
+    ],
+    [
+      'open slot renamed to the blocked slot name',
+      () => {
+        const shadow = host(
+          '<slot name="b"></slot><div class="rr-block"><slot name="a"></slot></div>',
+        ).shadowRoot!;
+        Object.assign(addTo(shadow.host), { slot: 'a' });
+        return () => shadow.firstElementChild!.setAttribute('name', 'a');
+      },
+    ],
+    [
+      'id of a masked ancestor changed',
+      () => {
+        const wrap = wrapper('');
+        wrap.id = 'm';
+        addTo(wrap);
+        return () => (wrap.id = 'n');
+      },
+    ],
+    [
+      'canvas moved out',
+      () => {
+        const canvas = addTo(slot('rr-block'));
+        return () => document.body.appendChild(canvas);
+      },
+    ],
+  ])('sends limit on the next tick when %s', async (_, hide) => {
+    addCanvas();
+    const show = hide();
+    start({
+      maxCanvases: 1,
+      maskSelector: '.mask, #m canvas',
+      workerFactory: throwing,
+    });
+    const walks = [await walked(1000), await walked(2000)];
+    show();
+    await Promise.resolve();
+    walks.push(await walked(3000));
+    expect(walks).toEqual([[1, 2], [1], [1, 2]]);
+    expect(trace).toEqual(['1 | ', '1 | ', '1 | 2 limit']);
+  });
+
+  const set = (name: string) => (el: Element) => el.setAttribute(name, 'x');
+  const append = (html: string) => (el: Element) =>
+    el.insertAdjacentHTML('beforeend', html);
+  it.each<[string, string, (el: Element) => unknown, number[]]>([
+    ['.mask', 'style change', set('style'), [1]],
+    ['.mask', 'data-x change', set('data-x'), [1]],
+    [':is(.mask)', 'style change', set('style'), [1, 2]],
+    ['[data-x], .mask', 'data-x change', set('data-x'), [1, 2]],
+    ['[ DATA-X ], .mask', 'data-x change', set('data-x'), [1, 2]],
+    ['[*|data-x], .mask', 'data-x change', set('data-x'), [1, 2]],
+    ['[data\\-x], .mask', 'data-x change', set('data-x'), [1, 2]],
+    ['[data-x="x"], .mask', 'data-x change', set('data-x'), [1, 2]],
+    [
+      '.mask',
+      'class change off its path',
+      (el) => el.previousElementSibling!.classList.add('x'),
+      [1],
+    ],
+    ['.mask', 'p added', append('<p>a</p>'), [1]],
+    ['.mask, .x ~ p', 'p added', append('<p>a</p>'), [1, 2]],
+    ['.mask, .x + p', 'p added', append('<p>a</p>'), [1, 2]],
+    ['.mask', 'slot added', append('<slot></slot>'), [1, 2]],
+    [
+      '.mask',
+      'div with a slot added',
+      append('<div><slot></slot></div>'),
+      [1, 2],
+    ],
+    ['.mask', 'iframe added', append('<iframe></iframe>'), [1, 2]],
+  ])('mask selector %s, %s', async (maskSelector, _, change, expected) => {
+    addCanvas();
+    const wrap = wrapper('mask');
+    addTo(wrap);
+    start({ maxCanvases: 1, maskSelector, workerFactory: throwing });
+    const walks = [await walked(1000), await walked(2000)];
+    change(wrap);
+    walks.push(await walked(3000));
+    expect(walks).toEqual([[1, 2], [1], expected]);
+    expect(trace).toEqual(['1 | ', '1 | ', '1 | ']);
+  });
+
+  it('re-walks a hidden canvas after 2 s with no DOM change', async () => {
+    addCanvas();
+    addCanvas();
+    addCanvas();
+    const real = vi.mocked(isCanvasMasked).getMockImplementation()!;
+    const masked = [2, 3];
+    vi.mocked(isCanvasMasked).mockImplementation((c) =>
+      masked.includes(mirror.getId(c)),
+    );
+    start({ maxCanvases: 1, maskSelector: '.mask', workerFactory: throwing });
+    const walks = [await walked(1000), await walked(2000)];
+    masked.shift();
+    walks.push(await walked(3000), await walked(4000), await walked(5000));
+    vi.mocked(isCanvasMasked).mockImplementation(real);
+    expect(walks).toEqual([[1, 2, 3], [1], [1], [1, 2, 3], [1]]);
+    expect(trace).toEqual(['1 | ', '1 | ', '1 | ', '1 | 2 limit', '1 | ']);
+  });
+
+  it('never gives a free slot to a hidden canvas it skips', async () => {
+    const first = addCanvas();
+    addTo(slot('rr-block'));
+    taint(first);
+    start({ maxCanvases: 1, workerFactory: throwing });
+    const walks = [await walked(1000), await walked(2000)];
+    expect(walks).toEqual([[1, 2], [1]]);
+    expect(trace).toEqual(['1 | 1 tainted', ' | ']);
+  });
+
+  it('stops following roots and elements a hidden canvas left', async () => {
+    const [from, to] = [slot('rr-block'), slot('rr-block')];
+    addCanvas();
+    const canvas = addTo(from);
+    start({ maxCanvases: 1, workerFactory: throwing });
+    await walked(1000);
+    to.appendChild(canvas);
+    await walked(2000);
+    from.shadowRoot!.firstElementChild!.className = 'other';
+    const walks = [await walked(3000)];
+    manager.onFullSnapshot();
+    await walked(4000);
+    from.shadowRoot!.append(document.createElement('slot'));
+    walks.push(await walked(5000));
+    to.shadowRoot!.firstElementChild!.className = 'other';
+    walks.push(await walked(6000));
+    expect(walks).toEqual([[1], [1], [1, 2]]);
+    expect(trace.slice(5)).toEqual(['1 | 2 limit']);
+  });
+
+  it('stops watching hidden canvases on stop', async () => {
+    const { prototype } = mutationObserverCtor()[0];
+    const observe = vi.spyOn(prototype, 'observe');
+    const disconnect = vi.spyOn(prototype, 'disconnect');
+    addCanvas();
+    addTo(slot('rr-block'));
+    start({ maxCanvases: 1, workerFactory: throwing });
+    await walked(1000);
+    expect(observe).toHaveBeenCalled();
+    disconnect.mockClear();
+    manager.reset();
+    expect(disconnect).toHaveBeenCalled();
+    observe.mockRestore();
+    disconnect.mockRestore();
   });
 
   it('samples and reports a mixed page as before', async () => {
@@ -1218,6 +1467,22 @@ describe('CanvasManager slot checks', () => {
       expect(trace).toEqual(expected);
     },
   );
+
+  it('iframe recorder in a masked div walks once and sends limit when the mask goes', async () => {
+    const wrap = wrapper('mask');
+    const frame = wrap.appendChild(document.createElement('iframe'));
+    for (let i = 0; i < 3; i++) addTo(frame.contentDocument!.body);
+    start(
+      { maxCanvases: 1, maskSelector: '.mask', workerFactory: throwing },
+      2,
+      frame.contentWindow,
+    );
+    const walks = [await walked(1000), await walked(2000)];
+    wrap.className = '';
+    walks.push(await walked(3000));
+    expect(walks).toEqual([[1, 2, 3], [], [1, 2, 3]]);
+    expect(trace).toEqual([' | ', ' | ', '1 | 2 limit,3 limit']);
+  });
 });
 
 describe('CanvasManager main-thread report', () => {
