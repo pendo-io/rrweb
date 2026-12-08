@@ -2188,6 +2188,7 @@ export class Replayer {
           stylesToAdopt;
       else if (targetHost.nodeName === '#document')
         (targetHost as Document).adoptedStyleSheets = stylesToAdopt;
+      const retried = count > 0;
 
       /**
        * In the live mode where events are transferred over network without strict order guarantee, some newer events are applied before some old events and adopted stylesheets may haven't been created.
@@ -2200,6 +2201,11 @@ export class Replayer {
         );
         count++;
       }
+      if (retried && this.mirror.getNode(data.id) === targetHost)
+        this.emitter.emit(ReplayerEvents.AdoptedStyleSheetsRetry, {
+          id: data.id,
+          target: targetHost,
+        });
     };
     adoptStyleSheets(targetHost, data.styleIds);
   }

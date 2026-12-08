@@ -443,21 +443,22 @@ replayer.on(EVENT_NAME, (payload) => {
 
 The event list:
 
-| Event                  | Description                         | Value             |
-| ---------------------- | ----------------------------------- | ----------------- |
-| start                  | started to replay                   | -                 |
-| pause                  | paused the replay                   | -                 |
-| finish                 | finished the replay                 | -                 |
-| resize                 | the viewport has changed            | { width, height } |
-| fullsnapshot-rebuilded | rebuilded a full snapshot           | event             |
-| load-stylesheet-start  | started to load remote stylesheets  | -                 |
-| load-stylesheet-end    | loaded remote stylesheets           | -                 |
-| skip-start             | started to skip inactive time       | { speed }         |
-| skip-end               | skipped inactive time               | { speed }         |
-| mouse-interaction      | mouse interaction has been replayed | { type, target }  |
-| event-cast             | event has been replayed             | event             |
-| custom-event           | custom event has been replayed      | event             |
-| destroy                | destroyed the replayer              | -                 |
+| Event                      | Description                          | Value             |
+| -------------------------- | ------------------------------------ | ----------------- |
+| start                      | started to replay                    | -                 |
+| pause                      | paused the replay                    | -                 |
+| finish                     | finished the replay                  | -                 |
+| resize                     | the viewport has changed             | { width, height } |
+| fullsnapshot-rebuilded     | rebuilded a full snapshot            | event             |
+| load-stylesheet-start      | started to load remote stylesheets   | -                 |
+| load-stylesheet-end        | loaded remote stylesheets            | -                 |
+| skip-start                 | started to skip inactive time        | { speed }         |
+| skip-end                   | skipped inactive time                | { speed }         |
+| mouse-interaction          | mouse interaction has been replayed  | { type, target }  |
+| event-cast                 | event has been replayed              | event             |
+| custom-event               | custom event has been replayed       | event             |
+| destroy                    | destroyed the replayer               | -                 |
+| adopted-style-sheets-retry | retry reassigned adopted stylesheets | { id, target }    |
 
 The rrweb-replayer also re-expose the event listener via a `component.addEventListener` API.
 

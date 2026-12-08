@@ -458,21 +458,22 @@ replayer.on(EVENT_NAME, (payload) => {
 
 其包含的事件如下：
 
-| 事件类型               | 描述                   | 值                |
-| ---------------------- | ---------------------- | ----------------- |
-| start                  | 回放开始               | -                 |
-| pause                  | 回放暂停               | -                 |
-| finish                 | 回放完成               | -                 |
-| resize                 | 回放视图大小发生变化   | { width, height } |
-| fullsnapshot-rebuilded | 全量快照完成重建       | event             |
-| load-stylesheet-start  | 开始加载远端样式表     | -                 |
-| load-stylesheet-end    | 加载远端样式表完成     | -                 |
-| skip-start             | 开始跳过无用户操作时间 | { speed }         |
-| skip-end               | 结束无用户操作时间     | { speed }         |
-| mouse-interaction      | 回放鼠标交互事件       | { type, target }  |
-| event-cast             | 回放 event             | event             |
-| custom-event           | 回放自定义事件         | event             |
-| destroy                | 销毁播放器             | -                 |
+| 事件类型                   | 描述                              | 值                |
+| -------------------------- | --------------------------------- | ----------------- |
+| start                      | 回放开始                          | -                 |
+| pause                      | 回放暂停                          | -                 |
+| finish                     | 回放完成                          | -                 |
+| resize                     | 回放视图大小发生变化              | { width, height } |
+| fullsnapshot-rebuilded     | 全量快照完成重建                  | event             |
+| load-stylesheet-start      | 开始加载远端样式表                | -                 |
+| load-stylesheet-end        | 加载远端样式表完成                | -                 |
+| skip-start                 | 开始跳过无用户操作时间            | { speed }         |
+| skip-end                   | 结束无用户操作时间                | { speed }         |
+| mouse-interaction          | 回放鼠标交互事件                  | { type, target }  |
+| event-cast                 | 回放 event                        | event             |
+| custom-event               | 回放自定义事件                    | event             |
+| destroy                    | 销毁播放器                        | -                 |
+| adopted-style-sheets-retry | 重试时重新应用 adoptedStyleSheets | { id, target }    |
 
 使用 `rrweb-player` 时，也可以通过 `addEventListener` API 使用相同的事件功能，并且会获得 3 个额外的事件：
 
