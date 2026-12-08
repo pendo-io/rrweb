@@ -311,6 +311,22 @@ export function isCanvasBlockedInShadow(
   }
 }
 
+const maskedCanvasAttributes = [
+  'class',
+  'id',
+  'width',
+  'height',
+  'style',
+  'hidden',
+];
+
+export function isMaskedCanvasAttribute(
+  name: string,
+  namespace: string | null,
+): boolean {
+  return namespace === null && maskedCanvasAttributes.includes(name);
+}
+
 export function isCanvasMasked(
   canvas: Element,
   selector: string | null | undefined,
@@ -822,11 +838,18 @@ function serializeElementNode(
   const needHide =
     needBlock && hideSelector ? _isBlockedElement(n, '', hideSelector) : false;
   const tagName = getValidTagName(n);
+  const maskedCanvas =
+    tagName === 'canvas' && !needBlock && isCanvasMasked(n, canvasMaskSelector);
   let attributes: attributes = {};
   const len = n.attributes.length;
   for (let i = 0; i < len; i++) {
     const attr = n.attributes[i];
-    if (!ignoreAttribute(tagName, attr.name, attr.value)) {
+    if (
+      maskedCanvas &&
+      !isMaskedCanvasAttribute(attr.name, attr.namespaceURI)
+    ) {
+      if (attr.namespaceURI === null) attributes[attr.name] = '';
+    } else if (!ignoreAttribute(tagName, attr.name, attr.value)) {
       attributes[attr.name] = transformAttribute(
         doc,
         tagName,
@@ -906,12 +929,7 @@ function serializeElementNode(
   }
 
   // canvas image data
-  if (
-    tagName === 'canvas' &&
-    recordCanvas &&
-    !needBlock &&
-    !isCanvasMasked(n, canvasMaskSelector)
-  ) {
+  if (tagName === 'canvas' && recordCanvas && !needBlock && !maskedCanvas) {
     try {
       if (!takeFirstFrameSlot(n as HTMLCanvasElement)) {
         attributes.rr_canvasStatus = 'limit';
@@ -1064,7 +1082,7 @@ function serializeElementNode(
     attributes,
     childNodes: [],
     isSVG: isSVGElement(n as Element) || undefined,
-    needBlock,
+    needBlock: needBlock || maskedCanvas,
     rootId,
     isCustom: isCustomElement,
   };

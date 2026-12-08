@@ -444,3 +444,62 @@ describe('isCanvasMasked', () => {
     expect(isCanvasMasked(canvas, '!')).toBe(true);
   });
 });
+
+describe('masked canvas', () => {
+  const serialize = (id: string, canvasMaskSelector?: string) =>
+    serializeNodeWithId(document.getElementById(id)!, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'blockblock',
+      blockSelector: null,
+      hideSelector: null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      slimDOMOptions: {},
+      canvasMaskSelector,
+    }) as elementNode;
+
+  const html = (id: string) =>
+    `<canvas id="${id}" class="c" width="10" height="20" style="width: 5px;" hidden title="t" aria-label="a" data-x="d" rr_dataURL="x"><p>fallback</p></canvas>`;
+
+  it('keeps only layout attributes and no children', () => {
+    document.body.innerHTML = `<div id="wrap" class="mask" title="w">${html(
+      'masked',
+    )}</div>${html('plain')}`;
+    const canvas = document.getElementById('masked')!;
+    canvas.setAttributeNS('urn:x', 'style', 'ns');
+    canvas.setAttributeNS('urn:x', 'Hidden', 'ns');
+    expect(serialize('masked', '.mask')).toEqual(
+      expect.objectContaining({
+        attributes: {
+          id: 'masked',
+          class: 'c',
+          width: '10',
+          height: '20',
+          style: 'width: 5px;',
+          hidden: '',
+          title: '',
+          'aria-label': '',
+          'data-x': '',
+          rr_dataurl: '',
+        },
+        childNodes: [],
+      }),
+    );
+    expect(serialize('wrap', '.mask').attributes.title).toBe('w');
+    const plain = serialize('plain', '.mask');
+    expect(plain.attributes).toMatchObject({ title: 't', 'data-x': 'd' });
+    expect(plain.childNodes).toHaveLength(1);
+  });
+
+  it('is unchanged without a selector', () => {
+    document.body.innerHTML = `<div class="mask">${html('masked')}</div>`;
+    const sn = serialize('masked');
+    expect(sn.attributes).toMatchObject({ title: 't', 'aria-label': 'a' });
+    expect(sn.childNodes).toHaveLength(1);
+  });
+});
