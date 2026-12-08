@@ -6,9 +6,11 @@ import { is2DCanvasBlank, isShadowRoot } from './snapshot-utils';
 const FIRST_FRAME_BUDGET_MS = 30;
 let firstFrameWindowStart = 0;
 let firstFrameSpentMs = 0;
-// Set by snapshot(); canvases serialized after it (mutations, iframes) get none.
+// Set by snapshot(); canvases added after it get none, iframe documents get what it left.
 let firstFrameSlots = Infinity;
 let shadowFirstFrameSlots = Infinity;
+let iframeFirstFrameSlots = 0;
+let iframeSlotDoc: Document | null = null;
 
 type Method = ((...args: unknown[]) => unknown) & {
   __rrweb_original__?: (...args: unknown[]) => unknown;
@@ -24,6 +26,7 @@ export function resetFirstFrameSlots(
   doc?: Document,
   isBlocked?: (canvas: HTMLCanvasElement) => boolean,
 ) {
+  iframeSlotDoc = null;
   firstFrameSlots =
     Number.isInteger(maxCanvases) && maxCanvases > 0 ? maxCanvases : Infinity;
   shadowFirstFrameSlots = firstFrameSlots;
@@ -35,12 +38,31 @@ export function resetFirstFrameSlots(
 }
 
 export function closeFirstFrameSlots() {
-  if (firstFrameSlots !== Infinity) firstFrameSlots = 0;
+  if (firstFrameSlots === Infinity) return;
+  iframeFirstFrameSlots = firstFrameSlots;
+  firstFrameSlots = 0;
+  shadowFirstFrameSlots = Infinity;
+  iframeSlotDoc = null;
+}
+
+export function withIframeFirstFrameSlots(
+  doc: Document | null,
+  serialize: () => unknown,
+) {
+  if (firstFrameSlots === Infinity || !doc) return serialize();
+  firstFrameSlots = iframeFirstFrameSlots;
+  iframeSlotDoc = doc;
+  try {
+    return serialize();
+  } finally {
+    if (iframeSlotDoc === doc) closeFirstFrameSlots();
+  }
 }
 
 export function takeFirstFrameSlot(canvas: HTMLCanvasElement) {
   const { width, height } = canvas;
   if (!width || !height || firstFrameSlots === Infinity) return true;
+  if (iframeSlotDoc && canvas.ownerDocument !== iframeSlotDoc) return false;
   if (isShadowRoot(dom.getRootNode(canvas)) && shadowFirstFrameSlots-- <= 0)
     return false;
   return firstFrameSlots-- > 0;
@@ -62,7 +84,9 @@ export function canvasFirstFrame(
     firstFrameSpentMs = 0;
   }
   if (firstFrameSpentMs >= FIRST_FRAME_BUDGET_MS) {
-    return { rr_canvasStatus: 'deferred' };
+    if (!iframeSlotDoc) return { rr_canvasStatus: 'deferred' };
+    firstFrameSlots++;
+    return { rr_canvasStatus: 'limit' };
   }
   try {
     const context = (canvas as ICanvas).__context;

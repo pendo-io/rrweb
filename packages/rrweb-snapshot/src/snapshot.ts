@@ -39,6 +39,7 @@ import {
   releaseFirstFrameSlot,
   resetFirstFrameSlots,
   takeFirstFrameSlot,
+  withIframeFirstFrameSlots,
 } from './canvas-first-frame';
 
 let _id = 1;
@@ -417,13 +418,19 @@ export function needMaskingText(
   return false;
 }
 
+const iframeLoadListeners = new WeakMap<HTMLIFrameElement, () => unknown>();
+
 // https://stackoverflow.com/a/36155560
 // https://stackoverflow.com/a/69694808 (for handling blank frames in chrome)
 function onceIframeLoaded(
   iframeEl: HTMLIFrameElement,
-  listener: () => unknown,
+  onLoad: () => unknown,
   iframeLoadTimeout: number,
 ) {
+  const listener = () =>
+    iframeLoadListeners.get(iframeEl) === listener &&
+    withIframeFirstFrameSlots(iframeEl.contentDocument, onLoad);
+  iframeLoadListeners.set(iframeEl, listener);
   const win = iframeEl.contentWindow;
   if (!win) {
     return;

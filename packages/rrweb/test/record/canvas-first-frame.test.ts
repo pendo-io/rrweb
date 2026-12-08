@@ -158,24 +158,60 @@ describe('record canvas first frame', () => {
             return parent.appendChild(canvas);
           };
           const wait = () => new Promise((r) => setTimeout(r, 100));
+          (window as any).spyFrame = (win: any) => {
+            const read = win.HTMLCanvasElement.prototype.toDataURL;
+            win.HTMLCanvasElement.prototype.toDataURL = function (...a: any) {
+              if (this.isConnected) reads.push(this.id);
+              return read.apply(this, a);
+            };
+            const draw = win.CanvasRenderingContext2D.prototype.drawImage;
+            win.CanvasRenderingContext2D.prototype.drawImage = function (
+              source: any,
+              ...rest: any[]
+            ) {
+              if (source.id) reads.push(source.id);
+              return draw.call(this, source, ...rest);
+            };
+          };
+          const frame = (canvasIds: string[], parent: Node = document.body) => {
+            const iframe = parent.ownerDocument!.createElement('iframe');
+            iframe.srcdoc = `${canvasIds
+              .map((id) => `<canvas id="${id}"></canvas>`)
+              .join('')}<script>top.spyFrame(window);
+              document.querySelectorAll('canvas').forEach((c) =>
+                c.getContext('2d').fillRect(0, 0, 10, 10));</script>`;
+            const loaded = new Promise((r) =>
+              iframe.addEventListener('load', () => r(iframe)),
+            );
+            parent.appendChild(iframe);
+            return loaded;
+          };
           await new Function(
             'add',
             'wait',
+            'frame',
             `return (async () => {${setup}})()`,
-          )(add, wait);
+          )(add, wait, frame);
           performance.now = () => 0;
           const { record } = (window as any).rrweb;
-          record({
-            emit: (window as any).emit,
-            recordCanvas: true,
-            ...options,
-          });
+          const start = () =>
+            record({
+              emit: (window as any).emit,
+              recordCanvas: true,
+              ...options,
+            });
+          let stop = start();
+          (window as any).restart = () => {
+            stop();
+            stop = start();
+          };
           await new Function(
             'add',
             'wait',
             'sampled',
+            'frame',
             `return (async () => {${after}})()`,
-          )(add, wait, sampled);
+          )(add, wait, sampled, frame);
           await wait();
           return { reads, sampled, snapshots: [] };
         },
@@ -360,20 +396,253 @@ describe('record canvas first frame', () => {
     expect([...new Set(sampled)].sort()).toEqual([...ids(0, 4), 'top']);
   });
 
-  it('takes no first pictures of same-origin iframe canvases', async () => {
-    const { snapshots } = await recordCanvases(
+  for (const options of [firstFrame, { sampling: { canvas: 20 } }]) {
+    it(`gives same-origin iframe canvases the first-picture slots the top document leaves free (${JSON.stringify(
+      options,
+    )})`, async () => {
+      const { reads, sampled, snapshots } = await recordCanvases(
+        { ...options, canvasOptions: { maxCanvases: 20 } },
+        `for (let i = 0; i < 7; i++) add('c' + i);
+         await frame(['f0']);`,
+      );
+      const all = snapshots.flat();
+      expect(pictured(all)).toEqual([...ids(0, 7), 'f0']);
+      expect(limited(all)).toEqual([]);
+      expect(reads).toContain('f0');
+      expect([...new Set(sampled)].sort()).toEqual(ids(0, 7));
+    });
+  }
+
+  it('keeps maxCanvases across the top document and iframe documents', async () => {
+    const { reads, sampled, snapshots } = await recordCanvases(
       { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
-      `const frame = document.createElement('iframe');
-       frame.srcdoc = '<body></body>';
-       document.body.appendChild(frame);
-       await new Promise((r) => frame.addEventListener('load', r));
-       add('f0', frame.contentDocument.body);
-       for (let i = 0; i < 4; i++) add('c' + i);`,
+      `for (let i = 0; i < 3; i++) add('c' + i);
+       await frame(['f0', 'f1', 'f2', 'f3']);`,
     );
     const all = snapshots.flat();
-    expect(pictured(all)).toEqual(ids(0, 4));
-    expect(limited(all)).toEqual(['f0']);
+    expect(pictured(all)).toEqual([...ids(0, 3), 'f0', 'f1']);
+    expect(limited(all)).toEqual(['f2', 'f3']);
+    expect(reads).toEqual([...ids(0, 3), 'f0', 'f1']);
+    expect([...new Set(sampled)].sort()).toEqual(ids(0, 3));
   });
+
+  for (const top of [5, 8]) {
+    it(`gives iframe canvases no first picture when ${top} top canvases use every slot`, async () => {
+      const { reads, snapshots } = await recordCanvases(
+        { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+        `for (let i = 0; i < ${top}; i++) add('c' + i);
+         await frame(['f0']);`,
+      );
+      const all = snapshots.flat();
+      expect(pictured(all)).toEqual(ids(0, 5));
+      expect(limited(all)).toEqual([...ids(5, top), 'f0']);
+      expect(reads).toEqual(ids(0, 5));
+    });
+  }
+
+  it('shares the free slots between iframes, nested iframes and iframes added later', async () => {
+    const { reads, snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      `add('c0'); add('c1');
+       const outer = await frame(['a0']);
+       await frame(['n0'], outer.contentDocument.body);`,
+      `await wait();
+       await frame(['l0', 'l1']);`,
+    );
+    const all = snapshots.flat();
+    expect(pictured(all)).toEqual(['c0', 'c1', 'a0', 'n0', 'l0']);
+    expect(limited(all)).toEqual(['l1']);
+    expect(reads).toEqual(['c0', 'c1', 'a0', 'n0', 'l0']);
+  });
+
+  it('spends the iframe slots on reloads and refills them at the next full snapshot', async () => {
+    const { snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 3 } },
+      `add('c0');
+       await frame(['f0']);`,
+      `const iframe = document.querySelector('iframe');
+       for (let i = 0; i < 2; i++) {
+         await wait();
+         iframe.contentWindow.location.reload();
+         await new Promise((r) => iframe.addEventListener('load', r, { once: true }));
+       }
+       await wait();
+       window.rrweb.record.takeFullSnapshot();`,
+    );
+    const f0 = snapshots.flat().filter((c) => c.id === 'f0');
+    expect(f0.map((c) => c.rr_canvasStatus ?? !!c.rr_dataURL)).toEqual([
+      true,
+      true,
+      'limit',
+      true,
+    ]);
+  });
+
+  for (const restart of [
+    'window.rrweb.record.takeFullSnapshot()',
+    'window.restart()',
+  ]) {
+    it(`serializes a reloaded iframe once after ${restart}`, async () => {
+      const { reads, snapshots } = await recordCanvases(
+        { ...firstFrame, canvasOptions: { maxCanvases: 3 } },
+        `add('c0');
+         await frame(['f0']);`,
+        `await wait();
+         ${restart};
+         await wait();
+         const iframe = document.querySelector('iframe');
+         iframe.contentWindow.location.reload();
+         await new Promise((r) => iframe.addEventListener('load', r, { once: true }));`,
+      );
+      const f0 = snapshots.flat().filter((c) => c.id === 'f0');
+      expect(f0.map((c) => c.rr_canvasStatus ?? !!c.rr_dataURL)).toEqual([
+        true,
+        true,
+        true,
+      ]);
+      expect(reads.filter((id) => id === 'f0')).toHaveLength(3);
+    });
+  }
+
+  it('gives back the slot of an iframe canvas over the time budget, as limit', async () => {
+    const { snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 2 } },
+      `add('c0');
+       await frame(['f0']);`,
+      `await wait();
+       let now = 0;
+       performance.now = () => (now += 40);
+       window.rrweb.record.takeFullSnapshot();
+       await wait();
+       performance.now = () => 1e6;
+       await frame(['l0']);`,
+    );
+    expect(
+      snapshots
+        .flat()
+        .slice(-3)
+        .map((c) => [c.id, c.rr_canvasStatus ?? !!c.rr_dataURL]),
+    ).toEqual([
+      ['c0', true],
+      ['f0', 'limit'],
+      ['l0', true],
+    ]);
+  });
+
+  it('keeps canvases added after the snapshot out of first pictures, in the top document and in a loaded iframe', async () => {
+    const { reads, snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      `add('c0');
+       await frame(['f0']);`,
+      `await wait();
+       add('late');
+       add('inFrame', document.querySelector('iframe').contentDocument.body);
+       await wait();`,
+    );
+    const all = snapshots.flat();
+    expect(pictured(all)).toEqual(['c0', 'f0']);
+    expect(limited(all).sort()).toEqual(['inFrame', 'late']);
+    expect(reads).toEqual(['c0', 'f0']);
+  });
+
+  it('gives the slot of a tainted iframe canvas to the next iframe canvas', async () => {
+    const { port } = server.address() as AddressInfo;
+    const { snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 3 } },
+      `add('c0');
+       const iframe = await frame(['f0', 'f1', 'f2']);
+       const image = new Image();
+       image.src = 'http://127.0.0.1:${port}/html/assets/robot.png';
+       await image.decode();
+       const tainted = add('tainted');
+       tainted.getContext('2d').drawImage(image, 0, 0);
+       iframe.contentDocument.body.prepend(tainted);`,
+    );
+    const all = snapshots.flat();
+    expect(all.map((c) => c.rr_canvasStatus)).toEqual([
+      undefined,
+      'tainted',
+      undefined,
+      undefined,
+      'limit',
+    ]);
+    expect(pictured(all)).toEqual(['c0', 'f0', 'f1']);
+  });
+
+  it('never reads blocked or masked iframe canvases and gives their slots on', async () => {
+    const { reads, snapshots } = await recordCanvases(
+      {
+        ...firstFrame,
+        canvasOptions: { maxCanvases: 3, maskSelector: '.mask' },
+      },
+      `add('c0');
+       const masked = await frame(['m1']);
+       masked.className = 'mask';
+       const iframe = await frame(['b0', 'm0', 'f0', 'f1']);
+       const doc = iframe.contentDocument;
+       doc.getElementById('b0').className = 'rr-block';
+       doc.getElementById('m0').className = 'mask';`,
+    );
+    const all = snapshots.flat();
+    expect(pictured(all)).toEqual(['c0', 'f0', 'f1']);
+    expect(limited(all)).toEqual([]);
+    expect(reads).toEqual(['c0', 'f0', 'f1']);
+  });
+
+  it('gives shadow canvases in an iframe document the iframe slots', async () => {
+    const { reads, snapshots } = await recordCanvases(
+      {
+        ...firstFrame,
+        canvasOptions: { maxCanvases: 3, maskSelector: '.mask' },
+      },
+      `add('masked').className = 'mask';
+       add('c0');
+       const doc = (await frame([])).contentDocument;
+       const root = doc.body
+         .appendChild(doc.createElement('div'))
+         .attachShadow({ mode: 'open' });
+       add('s0', root);
+       add('s1', root);`,
+    );
+    const all = snapshots.flat();
+    expect(pictured(all)).toEqual(['c0', 's0', 's1']);
+    expect(limited(all)).toEqual([]);
+    expect(reads).toEqual(['c0', 's0', 's1']);
+  });
+
+  it('takes no slot for a canvas in an opaque sandboxed srcdoc iframe', async () => {
+    const { snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 2 } },
+      `add('c0');
+       const sandboxed = document.createElement('iframe');
+       sandboxed.setAttribute('sandbox', '');
+       sandboxed.srcdoc = '<canvas id="p0"></canvas>';
+       document.body.appendChild(sandboxed);
+       await frame(['f0']);`,
+    );
+    const all = snapshots.flat();
+    expect(pictured(all)).toEqual(['c0', 'f0']);
+    expect(limited(all)).toEqual(['p0']);
+  });
+
+  for (const options of [
+    firstFrame,
+    { ...firstFrame, canvasOptions: { maxCanvases: 0 } },
+    { ...firstFrame, sampling: {}, canvasOptions: { maxCanvases: 5 } },
+  ]) {
+    it(`keeps every iframe first picture without a valid maxCanvases (${JSON.stringify(
+      options,
+    )})`, async () => {
+      const { snapshots } = await recordCanvases(
+        options,
+        `for (let i = 0; i < 8; i++) add('c' + i);
+         await frame(['f0', 'f1']);`,
+      );
+      const all = snapshots.flat();
+      expect(pictured(all)).toEqual([...ids(0, 8), 'f0', 'f1']);
+      expect(limited(all)).toEqual([]);
+    });
+  }
 
   for (const options of [
     firstFrame,
