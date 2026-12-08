@@ -138,7 +138,6 @@ describe('record canvas mask selector', () => {
         dataURLOptions: { type: 'image/webp', quality: 0.4, maxDimension: 480 },
         ...options,
       });
-      await new Promise((r) => setTimeout(r, 100));
       add(masked, 'addedMasked');
       add(body, 'addedPlain');
       await new Promise((r) => setTimeout(r, 1000));
@@ -261,6 +260,251 @@ describe('record canvas mask selector', () => {
           e.data.id === id,
       ),
     ).toEqual([]);
+  });
+
+  const secrets = ['title', 'aria', 'data', 'fallback', 'child'];
+  const canvasHtml = (id: string, extra = '') =>
+    `<canvas id="${id}" ${extra} width="100" height="50" style="width: 200px;" title="${id}-title" aria-label="${id}-aria" data-v="${id}-data" role="img"><p>${id}-fallback <b>${id}-child</b></p></canvas>`;
+  const layout = (id: string, extra = {}) => ({
+    id,
+    width: '100',
+    height: '50',
+    style: 'width: 200px;',
+    title: '',
+    'aria-label': '',
+    'data-v': '',
+    role: '',
+    ...extra,
+  });
+  const leaked = (id: string, from: unknown = events) =>
+    secrets.filter((s) => JSON.stringify(from).includes(`${id}-${s}`));
+  const wait = () =>
+    page.evaluate(() => new Promise((r) => setTimeout(r, 150)));
+  const recordHtml = async (html: string, options: object, frame = '') => {
+    await page.evaluate(
+      async (html, options, frame) => {
+        document.body.innerHTML = html;
+        const iframe = document.querySelector('iframe');
+        if (iframe) {
+          iframe.srcdoc = frame;
+          await new Promise((r) => iframe.addEventListener('load', r));
+        }
+        (window as any).rrweb.record({
+          emit: (window as any).emit,
+          recordCanvas: true,
+          sampling: { canvas: 2 },
+          ...options,
+        });
+      },
+      html,
+      options,
+      frame,
+    );
+    await wait();
+  };
+  const mutations = () =>
+    events.filter(
+      (e: any) =>
+        e.type === EventType.IncrementalSnapshot &&
+        e.data.source === IncrementalSource.Mutation,
+    ) as any[];
+  const attributeChanges = (id: number) =>
+    mutations()
+      .flatMap((e) => e.data.attributes)
+      .filter((a) => a.id === id)
+      .reduce((all, a) => ({ ...all, ...a.attributes }), {});
+  const addsUnder = (id: number) =>
+    mutations()
+      .flatMap((e) => e.data.adds)
+      .filter((a) => a.parentId === id);
+  const masked = { canvasOptions: { maskSelector: '.mask' } };
+
+  it('keeps only layout attributes and no children on masked canvases', async () => {
+    await recordHtml(
+      `<style>.mask { border: 3px solid red; }</style>${canvasHtml(
+        'self',
+        'class="mask"',
+      )}<div class="mask" title="wrapper-title">${canvasHtml(
+        'inside',
+      )}</div>${canvasHtml('gone', 'class="mask" hidden')}${canvasHtml(
+        'plain',
+      )}<div class="mask"><iframe></iframe></div>`,
+      masked,
+      canvasHtml('framed'),
+    );
+    await page.click('#self');
+    await wait();
+    const canvases = canvasesById();
+    expect(canvases.self.attributes).toEqual(layout('self', { class: 'mask' }));
+    expect(canvases.inside.attributes).toEqual(layout('inside'));
+    expect(canvases.framed.attributes).toEqual(layout('framed'));
+    expect(canvases.gone.attributes).toEqual(
+      layout('gone', { class: 'mask', hidden: '' }),
+    );
+    for (const id of ['self', 'inside', 'framed', 'gone']) {
+      expect((canvases[id] as any).childNodes).toEqual([]);
+      expect(leaked(id)).toEqual([]);
+    }
+    expect(JSON.stringify(events)).toContain('wrapper-title');
+    expect(canvases.plain.attributes).toMatchObject({
+      title: 'plain-title',
+      'aria-label': 'plain-aria',
+      'data-v': 'plain-data',
+      role: 'img',
+    });
+    expect(leaked('plain')).toEqual(secrets);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          source: IncrementalSource.MouseInteraction,
+          type: MouseInteractions.Click,
+          id: canvases.self.id,
+        }),
+      }),
+    );
+    const boxes = await page.evaluate(async (events) => {
+      const rect = (doc: Document) =>
+        ['self', 'inside', 'gone'].map((id) => {
+          const { width, height } = doc
+            .getElementById(id)!
+            .getBoundingClientRect();
+          return [width, height];
+        });
+      const original = rect(document);
+      const replayer = new (window as any).rrweb.Replayer(events, {
+        UNSAFE_replayCanvas: true,
+      });
+      replayer.pause(events[events.length - 1].timestamp - events[0].timestamp);
+      return { original, replayed: rect(replayer.iframe.contentDocument) };
+    }, events);
+    expect(boxes.original[0]).toEqual([206, 106]);
+    expect(boxes.replayed).toEqual(boxes.original);
+  });
+
+  it('drops attribute changes outside the list on masked canvases', async () => {
+    await recordHtml(
+      canvasHtml('self', 'class="mask"') +
+        canvasHtml('later') +
+        canvasHtml('plain'),
+      masked,
+    );
+    await page.evaluate(() => {
+      const change = (id: string, mask?: boolean) => {
+        const c = document.getElementById(id)!;
+        c.setAttributeNS('urn:x', 'hidden', `${id}-ns1`);
+        if (mask !== undefined) c.classList.toggle('mask', mask);
+        for (const [name, value] of [
+          ['title', 'title2'],
+          ['aria-label', 'aria2'],
+          ['data-v', 'data2'],
+          ['data-new', 'data3'],
+        ])
+          c.setAttribute(name, `${id}-${value}`);
+        c.setAttribute('width', '120');
+        c.setAttribute('height', '60');
+        c.id = id;
+        c.hidden = true;
+        c.style.height = '60px';
+      };
+      change('self');
+      change('later', true);
+      change('plain');
+      const p = document.querySelector('#later p') as HTMLElement;
+      p.title = 'later-p2';
+      p.firstChild!.textContent = 'later-text2';
+      p.append('later-add2');
+    });
+    await wait();
+    const canvases = canvasesById();
+    const allowed = ['class', 'height', 'hidden', 'style', 'width'];
+    const emptied = ['aria-label', 'data-new', 'data-v', 'title'];
+    for (const id of ['self', 'later']) {
+      const changes = attributeChanges(canvases[id].id);
+      for (const a of [...emptied, 'hidden']) expect(changes[a]).toBe('');
+      expect(Object.keys(changes).sort()).toEqual(
+        [...allowed, ...emptied]
+          .filter((a) => id === 'later' || a !== 'class')
+          .sort(),
+      );
+    }
+    expect(attributeChanges(canvases.plain.id)).toMatchObject({
+      title: 'plain-title2',
+      'data-new': 'plain-data3',
+    });
+    expect(JSON.stringify(mutations())).not.toMatch(/(self|later)-\w+\d/);
+    await page.evaluate(() => {
+      const c = document.getElementById('self')!;
+      c.classList.remove('mask');
+      c.title = 'self-unmasked';
+    });
+    await wait();
+    expect(attributeChanges(canvases.self.id)).toMatchObject({
+      class: '',
+      title: 'self-unmasked',
+    });
+  });
+
+  it('drops child nodes added to or moved with masked canvases', async () => {
+    await recordHtml(
+      `<div class="mask" id="box"></div>${canvasHtml(
+        'self',
+        'class="mask"',
+      )}${canvasHtml('moved')}${canvasHtml('plain')}`,
+      masked,
+    );
+    const before = events.length;
+    await page.evaluate((html) => {
+      document.getElementById('box')!.insertAdjacentHTML('beforeend', html);
+      for (const id of ['self', 'plain', 'late']) {
+        const p = document.createElement('p');
+        p.textContent = `${id}-appended`;
+        document.getElementById(id)!.appendChild(p);
+      }
+      document
+        .getElementById('box')!
+        .appendChild(document.getElementById('moved')!);
+      document.querySelector('#moved b')!.textContent = 'moved-appended';
+    }, canvasHtml('late'));
+    await wait();
+    const later = events.slice(before);
+    const canvases = canvasesById();
+    expect(canvases.late.attributes).toEqual(layout('late'));
+    expect(canvases.moved.attributes).toEqual(layout('moved'));
+    for (const id of ['self', 'late', 'moved']) {
+      expect(addsUnder(canvases[id].id)).toEqual([]);
+      expect(leaked(id, later)).toEqual([]);
+      expect(JSON.stringify(later)).not.toContain(`${id}-appended`);
+    }
+    expect(addsUnder(canvases.plain.id)).toHaveLength(1);
+    expect(JSON.stringify(later)).toContain('plain-appended');
+  });
+
+  it('keeps every attribute and child without a mask selector', async () => {
+    await recordHtml(canvasHtml('self', 'class="mask"'), {});
+    expect(canvasesById().self.attributes).toMatchObject({
+      title: 'self-title',
+      'aria-label': 'self-aria',
+    });
+    expect(leaked('self')).toEqual(secrets);
+  });
+
+  it('strips every canvas when the mask selector is invalid', async () => {
+    await recordHtml(canvasHtml('plain'), {
+      canvasOptions: { maskSelector: '!' },
+    });
+    expect(canvasesById().plain.attributes).toEqual(layout('plain'));
+    expect(leaked('plain')).toEqual([]);
+  });
+
+  it('strips masked canvases when canvas recording is off', async () => {
+    await recordHtml(canvasHtml('self', 'class="mask"'), {
+      ...masked,
+      recordCanvas: false,
+    });
+    expect(canvasesById().self.attributes).toEqual(
+      layout('self', { class: 'mask' }),
+    );
+    expect(leaked('self')).toEqual([]);
   });
 
   it('advertises the option', async () => {

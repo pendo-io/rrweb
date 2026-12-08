@@ -11,6 +11,8 @@ import {
   toLowerCase,
   hasOpaqueSandbox,
   forgetDetachedSrcdocDocuments,
+  isCanvasMasked,
+  isMaskedCanvasAttribute,
 } from 'rrweb-snapshot';
 import type { observerParam, MutationBufferParam } from '../types';
 import type {
@@ -491,7 +493,8 @@ export default class MutationBuffer {
 
         if (
           !isBlocked(m.target, this.blockClass, this.blockSelector, false) &&
-          value !== m.oldValue
+          value !== m.oldValue &&
+          !this.maskedCanvasOf(m.target)
         ) {
           this.texts.push({
             value:
@@ -544,6 +547,19 @@ export default class MutationBuffer {
         }
         if (tagNameLower === 'iframe' && attributeName === 'srcdoc') {
           return;
+        }
+        if (
+          tagNameLower === 'canvas' &&
+          isMaskedCanvasAttribute(attributeName, null)
+        ) {
+          if (this.canvasManager.maskSelector)
+            value = target.getAttributeNS(null, attributeName);
+        } else {
+          const canvas = this.maskedCanvasOf(target);
+          if (canvas) {
+            if (canvas !== target) return;
+            value = target.hasAttributeNS(null, attributeName) ? '' : null;
+          }
         }
         if (
           tagNameLower === 'iframe' &&
@@ -658,7 +674,8 @@ export default class MutationBuffer {
           return; // any removedNodes won't have been in mirror either
         }
 
-        m.addedNodes.forEach((n) => this.genAdds(n, m.target));
+        if (!this.maskedCanvasOf(m.target))
+          m.addedNodes.forEach((n) => this.genAdds(n, m.target));
         m.removedNodes.forEach((n) => {
           const nodeId = this.mirror.getId(n);
           const parentId = isShadowRoot(m.target)
@@ -715,6 +732,25 @@ export default class MutationBuffer {
     }
   };
 
+  private maskedCanvasOf(n: Node) {
+    const canvas = this.canvasManager.maskSelector
+      ? (n.nodeType === n.ELEMENT_NODE
+          ? (n as Element)
+          : dom.parentElement(n)
+        )?.closest('canvas')
+      : null;
+    return canvas && isCanvasMasked(canvas, this.canvasManager.maskSelector)
+      ? canvas
+      : null;
+  }
+
+  private isMaskedCanvas(n: Node) {
+    return (
+      (n as Element).localName === 'canvas' &&
+      isCanvasMasked(n as Element, this.canvasManager.maskSelector)
+    );
+  }
+
   /**
    * Make sure you check if `n`'s parent is blocked before calling this function
    * */
@@ -744,7 +780,10 @@ export default class MutationBuffer {
 
     // if this node is blocked `serializeNode` will turn it into a placeholder element
     // but we have to remove it's children otherwise they will be added as placeholders too
-    if (!isBlocked(n, this.blockClass, this.blockSelector, false)) {
+    if (
+      !isBlocked(n, this.blockClass, this.blockSelector, false) &&
+      !this.isMaskedCanvas(n)
+    ) {
       dom.childNodes(n).forEach((childN) => this.genAdds(childN));
       if (hasShadowRoot(n)) {
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
