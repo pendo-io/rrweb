@@ -600,6 +600,7 @@ export type ImageBitmapDataURLWorkerParams = {
   dataURLOptions: DataURLOptions;
   skipBlank?: boolean;
   seq?: number;
+  maxBytes?: number;
 };
 
 export type CanvasWorkerRequest =

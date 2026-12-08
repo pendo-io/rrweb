@@ -50,6 +50,7 @@ export class CanvasManager {
   private mutationCb: canvasMutationCallback;
   private resetObservers?: listenerHandler;
   private onFullSnapshotCb?: () => void;
+  private onFrameDroppedCb?: (id: number) => void;
   private frozen = false;
   private locked = false;
   public stopped = false;
@@ -67,6 +68,10 @@ export class CanvasManager {
 
   public onFullSnapshot() {
     this.onFullSnapshotCb?.();
+  }
+
+  public frameDropped(id: number) {
+    this.onFrameDroppedCb?.(id);
   }
 
   public freeze() {
@@ -192,6 +197,7 @@ export class CanvasManager {
     };
     const statuses: Map<number, canvasStatusPayload['reason']> = new Map();
     let resend: Set<number> = new Set();
+    const dropped: Set<number> = new Set();
     let canvases: Map<number, HTMLCanvasElement> = new Map();
     let observedIds: Set<number> = new Set();
     let keepObserved = true;
@@ -272,6 +278,7 @@ export class CanvasManager {
       }
       if (statuses.get(id) !== 'webgl-blank' || resend.has(id)) report(id);
 
+      dropped.delete(id);
       this.mutationCb({
         id,
         type: CanvasContext['2D'],
@@ -330,6 +337,14 @@ export class CanvasManager {
     } else {
       useMainThread('unavailable');
     }
+
+    const forget = (id: number) =>
+      worker ? worker.postMessage({ kind: 'forget', id }) : encoder?.forget(id);
+    this.onFrameDroppedCb = (id) => {
+      if (!observedIds.has(id)) return;
+      dropped.add(id);
+      forget(id);
+    };
 
     this.onFullSnapshotCb = () => {
       snapshotTaken = true;
@@ -468,11 +483,11 @@ export class CanvasManager {
       observedIds.forEach((id) => {
         if (ids.has(id)) return;
         if (inFlight.has(id)) stale.add(id);
-        if (worker) worker.postMessage({ kind: 'forget', id });
-        else encoder?.forget(id);
+        dropped.delete(id);
+        forget(id);
       });
       observedIds = ids;
-      for (const id of ids) {
+      for (const id of new Set([...dropped, ...ids])) {
         const canvas = canvases.get(id)!;
         if (inFlight.has(id)) continue;
         if (statuses.get(id) === 'tainted' && !resend.has(id)) continue;
@@ -500,6 +515,7 @@ export class CanvasManager {
                 dataURLOptions,
                 skipBlank,
                 seq,
+                maxBytes: maxFrameBytes,
               },
               [bitmap],
             );
@@ -527,6 +543,7 @@ export class CanvasManager {
                 height,
                 dataURLOptions,
                 skipBlank,
+                maxFrameBytes,
               ),
             );
           } finally {
@@ -563,6 +580,7 @@ export class CanvasManager {
     this.resetObservers = () => {
       stopped = true;
       this.onFullSnapshotCb = undefined;
+      this.onFrameDroppedCb = undefined;
       canvasContextReset();
       glTagger.reset();
       clearTimeout(startTimeout);

@@ -45,6 +45,7 @@ worker.onmessage = async function (e) {
         data.height as number,
         (data.dataURLOptions as DataURLOptions) || {},
         data.skipBlank === true,
+        typeof data.maxBytes === 'number' ? data.maxBytes : undefined,
       )),
       seq,
     });

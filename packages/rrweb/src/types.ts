@@ -52,7 +52,7 @@ export type CanvasOptions = {
   forcePreserveDrawingBuffer?: boolean;
   /** Most canvases sampled per page; canvases already sampled keep their slot until the next full snapshot. Default 5. Only when set, full snapshots also take at most this many first pictures. */
   maxCanvases?: number;
-  /** Drops a frame whose `base64` string is longer than this many characters (about 4/3 of the image bytes, not counting the event around it). Reported once as `encode-error` until the next full snapshot. Default: no limit. */
+  /** Frames whose `base64` string is longer than this many characters (about 4/3 of the image bytes, not counting the event around it) are encoded again smaller, up to 2 times; a frame that still does not fit is dropped and reported once as `encode-error` until the next full snapshot. Default: no limit. */
   maxFrameBytes?: number;
   /** Canvases matching this selector, or rendered inside a match, are recorded as elements without pictures, frames or their own draw commands. Invalid: no canvas is read. */
   maskSelector?: string;

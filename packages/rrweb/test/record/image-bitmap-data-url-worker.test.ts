@@ -32,6 +32,14 @@ describe('canvas worker', () => {
     expect(post).toHaveBeenCalledWith({ id: 1, status: 'unchanged', seq: 7 });
   });
 
+  it.each([
+    [9, 9],
+    ['9', undefined],
+  ])('passes maxBytes %j to the encoder as %s', async (maxBytes, expected) => {
+    await send({ ...request, maxBytes, bitmap: { close: vi.fn() } });
+    expect(encode.mock.lastCall![6]).toBe(expected);
+  });
+
   it('echoes the request seq on an error', async () => {
     await send({ ...request, seq: 8 });
     expect(post).toHaveBeenCalledWith({
