@@ -4,6 +4,7 @@ import * as path from 'path';
 import type * as puppeteer from 'puppeteer';
 import { vi } from 'vitest';
 import {
+  CANVAS_STATUS_TAG,
   EventType,
   IncrementalSource,
   type eventWithTime,
@@ -237,6 +238,27 @@ describe('record canvas first frame', () => {
     canvases.filter((c) => c.rr_canvasStatus === 'limit').map((c) => c.id);
   const ids = (from: number, to: number) =>
     Array.from({ length: to - from }, (_, i) => `c${from + i}`);
+  const loop = () => {
+    const names = new Map<number, string>();
+    const walk = (n: any) => {
+      if (n.tagName === 'canvas') names.set(n.id, n.attributes.id);
+      n.childNodes?.forEach(walk);
+    };
+    events.forEach((e: any) =>
+      e.type === EventType.FullSnapshot
+        ? walk(e.data.node)
+        : e.data?.adds?.forEach((a: any) => walk(a.node)),
+    );
+    return events.flatMap((e: any) =>
+      e.data?.source === IncrementalSource.CanvasMutation
+        ? [{ id: names.get(e.data.id), cmd: e.data.commands[1].args }]
+        : e.data?.tag === CANVAS_STATUS_TAG
+        ? [{ id: names.get(e.data.payload.id), status: e.data.payload.reason }]
+        : [],
+    );
+  };
+  const framesOf = (id: string) =>
+    loop().flatMap((f) => (f.id === id && f.cmd ? [f.cmd] : []));
   const firstFrame = {
     sampling: { canvas: 20 },
     dataURLOptions: { type: 'image/webp', quality: 0.4, maxDimension: 480 },
@@ -409,7 +431,7 @@ describe('record canvas first frame', () => {
       expect(pictured(all)).toEqual([...ids(0, 7), 'f0']);
       expect(limited(all)).toEqual([]);
       expect(reads).toContain('f0');
-      expect([...new Set(sampled)].sort()).toEqual(ids(0, 7));
+      expect([...new Set(sampled)].sort()).toEqual([...ids(0, 7), 'f0']);
     });
   }
 
@@ -423,7 +445,7 @@ describe('record canvas first frame', () => {
     expect(pictured(all)).toEqual([...ids(0, 3), 'f0', 'f1']);
     expect(limited(all)).toEqual(['f2', 'f3']);
     expect(reads).toEqual([...ids(0, 3), 'f0', 'f1']);
-    expect([...new Set(sampled)].sort()).toEqual(ids(0, 3));
+    expect([...new Set(sampled)].sort()).toEqual([...ids(0, 3), 'f0', 'f1']);
   });
 
   for (const top of [5, 8]) {
@@ -453,6 +475,31 @@ describe('record canvas first frame', () => {
     expect(pictured(all)).toEqual(['c0', 'c1', 'a0', 'n0', 'l0']);
     expect(limited(all)).toEqual(['l1']);
     expect(reads).toEqual(['c0', 'c1', 'a0', 'n0', 'l0']);
+  });
+
+  it('samples the canvases pictured by the last full snapshot across iframes and nested iframes', async () => {
+    const { sampled, snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      `add('c0'); add('c1');
+       const outer = await frame(['a0']);
+       await frame(['n0'], outer.contentDocument.body);
+       await frame(['l0', 'l1']);`,
+      `await wait();
+       window.rrweb.record.takeFullSnapshot();
+       await wait();
+       sampled.length = 0;
+       await wait();`,
+    );
+    const checkout = snapshots.slice(-4).flat();
+    expect(pictured(checkout)).toEqual(['c0', 'c1', 'a0', 'l0', 'l1']);
+    expect(limited(checkout)).toEqual(['n0']);
+    expect([...new Set(sampled)].sort()).toEqual([
+      'a0',
+      'c0',
+      'c1',
+      'l0',
+      'l1',
+    ]);
   });
 
   it('spends the iframe slots on reloads and refills them at the next full snapshot', async () => {
@@ -504,8 +551,8 @@ describe('record canvas first frame', () => {
     });
   }
 
-  it('gives back the slot of an iframe canvas over the time budget, as limit', async () => {
-    const { snapshots } = await recordCanvases(
+  it('keeps the slot of an iframe canvas over the time budget, as deferred, and samples it', async () => {
+    const { sampled, snapshots } = await recordCanvases(
       { ...firstFrame, canvasOptions: { maxCanvases: 2 } },
       `add('c0');
        await frame(['f0']);`,
@@ -515,7 +562,9 @@ describe('record canvas first frame', () => {
        window.rrweb.record.takeFullSnapshot();
        await wait();
        performance.now = () => 1e6;
-       await frame(['l0']);`,
+       await frame(['l0']);
+       await wait();
+       sampled.length = 0;`,
     );
     expect(
       snapshots
@@ -524,9 +573,10 @@ describe('record canvas first frame', () => {
         .map((c) => [c.id, c.rr_canvasStatus ?? !!c.rr_dataURL]),
     ).toEqual([
       ['c0', true],
-      ['f0', 'limit'],
-      ['l0', true],
+      ['f0', 'deferred'],
+      ['l0', 'limit'],
     ]);
+    expect([...new Set(sampled)].sort()).toEqual(['c0', 'f0']);
   });
 
   it('keeps canvases added after the snapshot out of first pictures, in the top document and in a loaded iframe', async () => {
@@ -623,6 +673,204 @@ describe('record canvas first frame', () => {
     const all = snapshots.flat();
     expect(pictured(all)).toEqual(['c0', 'f0']);
     expect(limited(all)).toEqual(['p0']);
+  });
+
+  it('samples an iframe canvas whose first picture failed to encode', async () => {
+    const { snapshots } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 2 } },
+      `add('c0');
+       const iframe = await frame(['f0']);
+       iframe.contentWindow.HTMLCanvasElement.prototype.toDataURL = () => {
+         throw new Error('encode');
+       };`,
+      'await wait();',
+    );
+    expect(pictured(snapshots.flat())).toEqual(['c0']);
+    expect(framesOf('f0').length).toBeGreaterThan(0);
+  });
+
+  it('records newer frames of a changing iframe canvas', async () => {
+    await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 2 } },
+      `add('c0');
+       await frame(['f0']);`,
+      `const ctx = document
+         .querySelector('iframe')
+         .contentDocument.getElementById('f0')
+         .getContext('2d');
+       for (const color of ['red', 'lime', 'blue']) {
+         await wait();
+         ctx.fillStyle = color;
+         ctx.fillRect(0, 0, 300, 150);
+         await wait();
+       }`,
+    );
+    const pictures = framesOf('f0').map((a) => a[0].args[0].data[0].base64);
+    expect(new Set(pictures).size).toBeGreaterThanOrEqual(4);
+  });
+
+  const phases = (sampled: string[]) =>
+    sampled
+      .join()
+      .split('|')
+      .map((p) => [...new Set(p.split(',').filter(Boolean))].sort());
+
+  it('applies maxCanvases to top and iframe canvases together in the frame loop', async () => {
+    const { sampled } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 3 } },
+      `add('c0');
+       add('c1');
+       await frame(['f0', 'f1']);`,
+      `await wait();
+       sampled.push('|');
+       document.getElementById('c0').remove();
+       await wait();
+       sampled.push('|');
+       await wait();`,
+    );
+    const [before, , after] = phases(sampled);
+    expect([before, after]).toEqual([
+      ['c0', 'c1', 'f0'],
+      ['c1', 'f0', 'f1'],
+    ]);
+    expect(
+      loop()
+        .filter((e) => e.id === 'f1' && !e.cmd)
+        .map((e) => e.status),
+    ).toEqual(['limit', undefined]);
+  });
+
+  for (const maxFrameBytes of [undefined, 10]) {
+    it(`applies maxDimension and maxFrameBytes (${maxFrameBytes}) to iframe frames`, async () => {
+      await recordCanvases(
+        { ...firstFrame, canvasOptions: { maxCanvases: 2, maxFrameBytes } },
+        `const doc = (await frame(['f0'])).contentDocument;
+         const f0 = Object.assign(doc.getElementById('f0'), {
+           width: 1000,
+           height: 500,
+         });
+         f0.getContext('2d').fillRect(0, 0, 1000, 500);`,
+        'await wait();',
+      );
+      const frames = framesOf('f0');
+      const statuses = loop().filter((e) => e.id === 'f0' && !e.cmd);
+      if (maxFrameBytes) {
+        expect(frames).toEqual([]);
+        expect(statuses).toEqual([{ id: 'f0', status: 'encode-error' }]);
+        return;
+      }
+      expect(statuses).toEqual([]);
+      expect(frames[0].slice(1)).toEqual([0, 0, 1000, 500]);
+      const { data, type } = frames[0][0].args[0];
+      expect(
+        await page.evaluate(
+          async (base64, type) => {
+            const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+            const image = await createImageBitmap(new Blob([bytes], { type }));
+            return [image.width, image.height];
+          },
+          data[0].base64,
+          type,
+        ),
+      ).toEqual([480, 240]);
+    });
+  }
+
+  it('never samples blocked, masked, cross-origin or opaque sandboxed iframe canvases', async () => {
+    const { port } = server.address() as AddressInfo;
+    const { reads, sampled } = await recordCanvases(
+      {
+        ...firstFrame,
+        canvasOptions: { maxCanvases: 20, maskSelector: '.mask' },
+      },
+      `add('c0');
+       (await frame(['m1'])).className = 'mask';
+       (await frame(['k0'])).id = 'later';
+       const doc = (await frame(['b0', 'm0', 'f0'])).contentDocument;
+       doc.getElementById('b0').className = 'rr-block';
+       doc.getElementById('m0').className = 'mask';
+       const sandboxed = document.createElement('iframe');
+       sandboxed.setAttribute('sandbox', '');
+       sandboxed.srcdoc = '<canvas id="p0"></canvas>';
+       document.body.appendChild(sandboxed);
+       const cross = document.createElement('iframe');
+       cross.src = 'http://127.0.0.1:${port}/html/canvas.html';
+       await new Promise((r) => {
+         cross.onload = r;
+         document.body.appendChild(cross);
+       });`,
+      `document.getElementById('later').className = 'rr-block';
+       await wait();`,
+    );
+    expect([...new Set(sampled)].sort()).toEqual(['c0', 'f0']);
+    expect(reads).toEqual(['c0', 'k0', 'f0']);
+    expect(framesOf('f0').length).toBeGreaterThan(0);
+  });
+
+  it('samples nested iframe canvases, not ones under a later blocked ancestor or slotted into blocked shadow content', async () => {
+    const { sampled } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 20 } },
+      `const outer = await frame([]);
+       await frame(['n0'], outer.contentDocument.body);
+       const wrap = document.body.appendChild(document.createElement('div'));
+       wrap.id = 'wrap';
+       await frame(['w0'], wrap);
+       const host = document.body.appendChild(document.createElement('div'));
+       host.attachShadow({ mode: 'open' }).innerHTML =
+         '<div class="rr-block"><slot></slot></div>';
+       await frame(['s0'], host);`,
+      `document.getElementById('wrap').className = 'rr-block';
+       await wait();`,
+    );
+    expect([...new Set(sampled)].sort()).toEqual(['n0']);
+  });
+
+  it('stops sampling the canvases of a removed or navigated iframe and frees their slots', async () => {
+    const { sampled } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 2 } },
+      `add('c0');
+       await frame(['a0']);
+       await frame(['b0']);`,
+      `await wait();
+       sampled.push('|');
+       const [a, b] = document.querySelectorAll('iframe');
+       a.remove();
+       await wait();
+       sampled.push('|');
+       await wait();
+       sampled.push('|');
+       await new Promise((r) => {
+         b.onload = r;
+         b.srcdoc = '<canvas id="n0"></canvas>';
+       });
+       await wait();
+       sampled.push('|');
+       await wait();`,
+    );
+    const [before, , removed, , navigated] = phases(sampled);
+    expect([before, removed, navigated]).toEqual([
+      ['a0', 'c0'],
+      ['b0', 'c0'],
+      ['c0', 'n0'],
+    ]);
+  });
+
+  it('samples only top canvases on a page without same-origin iframe canvases (unchanged)', async () => {
+    const { port } = server.address() as AddressInfo;
+    const { sampled } = await recordCanvases(
+      { ...firstFrame, canvasOptions: { maxCanvases: 5 } },
+      `for (let i = 0; i < 3; i++) add('c' + i);
+       await frame([]);
+       const cross = document.createElement('iframe');
+       cross.src = 'http://127.0.0.1:${port}/html/canvas.html';
+       await new Promise((r) => {
+         cross.onload = r;
+         document.body.appendChild(cross);
+       });`,
+      'await wait();',
+    );
+    expect([...new Set(sampled)].sort()).toEqual(ids(0, 3));
+    expect(loop().filter((e) => !e.cmd)).toEqual([]);
   });
 
   for (const options of [

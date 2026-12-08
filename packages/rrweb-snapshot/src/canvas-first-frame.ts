@@ -84,9 +84,7 @@ export function canvasFirstFrame(
     firstFrameSpentMs = 0;
   }
   if (firstFrameSpentMs >= FIRST_FRAME_BUDGET_MS) {
-    if (!iframeSlotDoc) return { rr_canvasStatus: 'deferred' };
-    firstFrameSlots++;
-    return { rr_canvasStatus: 'limit' };
+    return { rr_canvasStatus: 'deferred' };
   }
   try {
     const context = (canvas as ICanvas).__context;
