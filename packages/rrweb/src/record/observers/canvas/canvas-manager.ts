@@ -362,11 +362,23 @@ export class CanvasManager {
 
     const getCanvas = (): HTMLCanvasElement[] => {
       const matchedCanvas: HTMLCanvasElement[] = [];
-      win.document.querySelectorAll('canvas').forEach((canvas) => {
-        if (!isBlocked(canvas, blockClass, blockSelector, true)) {
-          matchedCanvas.push(canvas);
-        }
-      });
+      const docs = [win.document];
+      for (const doc of docs) {
+        doc.querySelectorAll('canvas').forEach((canvas) => {
+          if (!isBlocked(canvas, blockClass, blockSelector, true)) {
+            matchedCanvas.push(canvas);
+          }
+        });
+        doc.querySelectorAll('iframe').forEach((iframe) => {
+          const child = iframe.contentDocument;
+          if (
+            child &&
+            !isBlocked(iframe, blockClass, blockSelector, true) &&
+            !isCanvasBlockedInShadow(iframe, blockClass, blockSelector)
+          )
+            docs.push(child);
+        });
+      }
       return matchedCanvas;
     };
 

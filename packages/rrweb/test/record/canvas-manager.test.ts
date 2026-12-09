@@ -1112,7 +1112,11 @@ describe('CanvasManager slot checks', () => {
   const walked = async (t: number) => {
     vi.mocked(isCanvasBlockedInShadow).mockClear();
     await step(t);
-    return ids(vi.mocked(isCanvasBlockedInShadow).mock.calls);
+    return ids(
+      vi
+        .mocked(isCanvasBlockedInShadow)
+        .mock.calls.filter(([el]) => el instanceof HTMLCanvasElement),
+    );
   };
   const nestedBlocked = () => {
     const outer = host('<div><slot></slot></div>');
