@@ -7,6 +7,8 @@ class FakeCanvas {
   pixels = '';
   drawn = false;
   untouched = '';
+  readback = true;
+  reads = 0;
   size = [1, 1];
   get width() {
     return this.size[0];
@@ -32,6 +34,15 @@ class FakeCanvas {
         this.drawn = true;
       },
       clearRect: () => (this.pixels = ''),
+      // Blank is fully transparent, a label with '~' is partly see-through, anything else is opaque.
+      ...(this.readback && {
+        getImageData: () => {
+          this.reads++;
+          const { pixels } = this;
+          const alpha = !pixels ? 0 : pixels.includes('~') ? 128 : 255;
+          return { data: Uint8ClampedArray.of(0, 0, 0, 255, 0, 0, 0, alpha) };
+        },
+      }),
     };
   }
   convertToBlob = async (o: { type?: string; quality?: number }) => {
@@ -79,12 +90,41 @@ describe('FrameEncoder', () => {
     expect(frames.map(text)).toEqual(['480x240:a', '10x10:b']);
   });
 
-  it('falls back to PNG without WebP and never retries WebP', async () => {
-    canvas.types = ['image/jpeg', 'image/png'];
-    expect(await run(1, 'a')).toMatchObject({ type: 'image/png' });
-    expect(await run(2, 'b')).toMatchObject({ type: 'image/png' });
-    const types = canvas.encodes.map((e) => e.type);
-    expect(types).toEqual(['image/webp', ...Array(3).fill('image/png')]);
+  it('never reads pixels back while WebP works', async () => {
+    await run(1, 'a');
+    await run(1, 'b');
+    expect(canvas.reads).toBe(0);
+  });
+
+  describe('without WebP', () => {
+    beforeEach(() => (canvas.types = ['image/jpeg', 'image/png']));
+
+    it('encodes opaque frames as JPEG at the quality and never retries WebP', async () => {
+      expect(await run(1, 'a')).toMatchObject({ type: 'image/jpeg' });
+      expect(await run(2, 'b')).toMatchObject({ type: 'image/jpeg' });
+      expect(canvas.encodes).toEqual([
+        { type: 'image/webp', quality: 0.4 },
+        { type: 'image/png', quality: 0.4 },
+        { type: 'image/jpeg', quality: 0.4 },
+        { type: 'image/jpeg', quality: 0.4 },
+      ]);
+    });
+
+    it.each([
+      ['a frame with transparent pixels', 'a~', true],
+      ['a context without getImageData', 'a', false],
+    ])('keeps PNG for %s', async (_name, label, readback) => {
+      canvas.readback = readback;
+      expect(await run(1, label)).toMatchObject({ type: 'image/png' });
+    });
+
+    it('still reports blank frames', async () => {
+      const statuses = [];
+      for (const label of ['', 'a', '', 'a', 'b']) {
+        statuses.push((await run(1, label, 10, 10, {}, true)).status);
+      }
+      expect(statuses.join()).toBe('blank,frame,blank,unchanged,frame');
+    });
   });
 
   it('clamps quality to 0-1 and drops non-numbers', async () => {

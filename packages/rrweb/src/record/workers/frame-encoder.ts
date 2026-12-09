@@ -2,8 +2,9 @@ import { encode } from 'base64-arraybuffer';
 import type { CanvasWorkerResponse, DataURLOptions } from '@rrweb/types';
 
 const WEBP = 'image/webp';
+const JPEG = 'image/jpeg';
 const PNG = 'image/png';
-export const ALLOWED_TYPES: readonly string[] = [WEBP, 'image/jpeg', PNG];
+export const ALLOWED_TYPES: readonly string[] = [WEBP, JPEG, PNG];
 const MAX_SHRINKS = 2;
 
 export type FrameCanvas = {
@@ -11,7 +12,10 @@ export type FrameCanvas = {
   height: number;
   getContext(
     id: '2d',
-  ): Pick<CanvasRenderingContext2D, 'drawImage' | 'clearRect'> | null;
+  ):
+    | (Pick<CanvasRenderingContext2D, 'drawImage' | 'clearRect'> &
+        Partial<Pick<CanvasRenderingContext2D, 'getImageData'>>)
+    | null;
   convertToBlob?: (o: { type?: string; quality?: number }) => Promise<Blob>;
   toBlob?: (cb: (b: Blob | null) => void, type?: string, q?: number) => void;
 };
@@ -125,13 +129,30 @@ export class FrameEncoder {
     });
   }
 
+  // Without WebP (Safari), PNG ignores quality, and one frame of a busy canvas
+  // can be bigger than the whole per-second budget. So opaque frames use JPEG
+  // at the same quality. Frames with any transparency stay PNG, because JPEG
+  // has no alpha and would replay the see-through parts as black. The blank
+  // baseline is transparent, so it stays PNG and blank detection still works.
   private async toBlob(type?: string, quality?: number): Promise<Blob> {
-    const wantsWebp = type === WEBP && !this.webpUnsupported;
-    const encodeType = type === WEBP && !wantsWebp ? PNG : type;
-    const blob = await this.encodeCanvas(encodeType, quality);
-    if (!wantsWebp || blob.type === WEBP) return blob;
-    this.webpUnsupported = true;
-    return this.encodeCanvas(PNG, quality);
+    if (type !== WEBP) return this.encodeCanvas(type, quality);
+    if (!this.webpUnsupported) {
+      const blob = await this.encodeCanvas(WEBP, quality);
+      if (blob.type === WEBP) return blob;
+      this.webpUnsupported = true;
+    }
+    return this.encodeCanvas(this.isOpaque() ? JPEG : PNG, quality);
+  }
+
+  private isOpaque(): boolean {
+    const { width, height } = this.canvas;
+    const ctx = this.canvas.getContext('2d');
+    const data = ctx?.getImageData?.(0, 0, width, height).data;
+    if (!data) return false;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] !== 255) return false;
+    }
+    return true;
   }
 
   private encodeCanvas(type?: string, quality?: number): Promise<Blob> {
