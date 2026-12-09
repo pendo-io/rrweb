@@ -118,6 +118,43 @@ describe('FrameEncoder', () => {
       expect(await run(1, label)).toMatchObject({ type: 'image/png' });
     });
 
+    it('reports tainted when the pixel check is blocked', async () => {
+      canvas.getContext = () => ({
+        drawImage: () => undefined,
+        clearRect: () => undefined,
+        getImageData: () => {
+          throw new DOMException('', 'SecurityError');
+        },
+      });
+      expect(await run(1, 'a')).toEqual({ ...ERROR, reason: 'tainted' });
+    });
+
+    it('keeps JPEG for frames shrunk to fit maxBytes', async () => {
+      const encode = canvas.convertToBlob;
+      canvas.convertToBlob = async (o) => {
+        const blob = await encode(o);
+        const { width: w, height: h } = canvas;
+        return new Blob([(await blob.text()).padEnd(w * h, '.')], blob);
+      };
+      const frame = await encoder.encode(
+        1,
+        { label: 'a' } as never,
+        100,
+        100,
+        WEBP,
+        false,
+        5000,
+      );
+      expect(frame).toMatchObject({ status: 'frame', type: 'image/jpeg' });
+      expect(text(frame).split('.')[0]).toBe('55x55:a');
+      expect(canvas.encodes.map((e) => e.type)).toEqual([
+        'image/webp',
+        'image/png',
+        'image/jpeg',
+        'image/jpeg',
+      ]);
+    });
+
     it('still reports blank frames', async () => {
       const statuses = [];
       for (const label of ['', 'a', '', 'a', 'b']) {
