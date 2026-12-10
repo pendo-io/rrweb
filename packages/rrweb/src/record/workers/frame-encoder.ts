@@ -129,11 +129,8 @@ export class FrameEncoder {
     });
   }
 
-  // Without WebP (Safari), PNG ignores quality, and one frame of a busy canvas
-  // can be bigger than the whole per-second budget. So opaque frames use JPEG
-  // at the same quality. Frames with any transparency stay PNG, because JPEG
-  // has no alpha and would replay the see-through parts as black. The blank
-  // baseline is transparent, so it stays PNG and blank detection still works.
+  // Without WebP (Safari), opaque frames use JPEG because PNG is too big for
+  // the byte budget. Anything with transparency stays PNG (JPEG has no alpha).
   private async toBlob(type?: string, quality?: number): Promise<Blob> {
     if (type !== WEBP) return this.encodeCanvas(type, quality);
     if (!this.webpUnsupported) {

@@ -34,13 +34,14 @@ class FakeCanvas {
         this.drawn = true;
       },
       clearRect: () => (this.pixels = ''),
-      // Blank is fully transparent, a label with '~' is partly see-through, anything else is opaque.
       ...(this.readback && {
-        getImageData: () => {
+        getImageData: (_x: number, _y: number, w: number, h: number) => {
           this.reads++;
-          const { pixels } = this;
-          const alpha = !pixels ? 0 : pixels.includes('~') ? 128 : 255;
-          return { data: Uint8ClampedArray.of(0, 0, 0, 255, 0, 0, 0, alpha) };
+          const all = new Uint8ClampedArray(this.width * this.height * 4);
+          all.fill(this.pixels ? 255 : 0);
+          if (this.pixels.startsWith('~')) all[3] = 128;
+          if (this.pixels.endsWith('~')) all[all.length - 1] = 128;
+          return { data: all.subarray(0, w * h * 4) };
         },
       }),
     };
@@ -112,6 +113,7 @@ describe('FrameEncoder', () => {
 
     it.each([
       ['a frame with transparent pixels', 'a~', true],
+      ['a see-through first pixel', '~a', true],
       ['a context without getImageData', 'a', false],
     ])('keeps PNG for %s', async (_name, label, readback) => {
       canvas.readback = readback;
