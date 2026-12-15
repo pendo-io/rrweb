@@ -185,7 +185,7 @@ export class CanvasManager {
       forcePreserveDrawingBuffer,
     );
     const glTagger = initWebGLContextTagger(win);
-    const inFlight: Map<number, [number, number, number]> = new Map();
+    const inFlight: Map<number, [number, number, number, boolean]> = new Map();
     let requests = 0;
     const timeoutRounds: Set<number> = new Set();
     const tooBig: Set<number> = new Set();
@@ -248,8 +248,6 @@ export class CanvasManager {
       const attrs = gl?.getContextAttributes();
       return attrs?.preserveDrawingBuffer === false ? attrs : null;
     };
-    const isUnreadableWebGL = (canvas?: HTMLCanvasElement) =>
-      !!unreadableWebGL(canvas);
 
     const onResponse = (data: CanvasWorkerResponse, isTimeout = false) => {
       const { id, status, reason, base64, type, width, height, seq } = (data ??
@@ -263,8 +261,7 @@ export class CanvasManager {
       if (stale.delete(id) || !observedIds.has(id)) return;
       if (status === 'error')
         return report(id, reason === 'tainted' ? reason : 'encode-error');
-      if (status === 'blank' && isUnreadableWebGL(canvases.get(id)))
-        return report(id, 'webgl-blank');
+      if (status === 'blank' && size[3]) return report(id, 'webgl-blank');
       if (stopped || status !== 'frame') return;
       if (
         !ALLOWED_TYPES.includes(type) ||
@@ -501,6 +498,7 @@ export class CanvasManager {
         forget(id);
       });
       observedIds = ids;
+      const reads = [];
       for (const id of new Set([...dropped, ...ids])) {
         const canvas = canvases.get(id)!;
         if (inFlight.has(id)) continue;
@@ -513,13 +511,24 @@ export class CanvasManager {
         if (!width || !height || !canvas.isConnected || stopped) continue;
 
         const seq = ++requests;
-        const round = lastSnapshotTime;
-        inFlight.set(id, [width, height, seq]);
         const glAttrs = unreadableWebGL(canvas);
         const skipBlank = !!glAttrs;
+        inFlight.set(id, [width, height, seq, skipBlank]);
         const opaque = glAttrs?.alpha === false;
+        const read = new Promise<ImageBitmap>((resolve) =>
+          resolve(createImageBitmap(canvas)),
+        );
+        read.catch(() => undefined);
+        reads.push({ id, width, height, seq, skipBlank, opaque, read });
+      }
+      const round = lastSnapshotTime;
+      for (const { id, width, height, seq, skipBlank, opaque, read } of reads) {
         try {
-          const bitmap = await createImageBitmap(canvas);
+          const bitmap = await read;
+          if (stopped) {
+            bitmap.close();
+            continue;
+          }
           if (worker) {
             worker.postMessage(
               {
@@ -576,8 +585,20 @@ export class CanvasManager {
       }
     };
 
+    let armed = false;
+    const read = () => {
+      armed = false;
+      afterDraw?.disconnect();
+      void snapshotCanvases().finally(() => (busy = false));
+    };
+    const afterDraw =
+      typeof win.ResizeObserver === 'function'
+        ? new win.ResizeObserver(read)
+        : undefined;
+
     const takeCanvasSnapshots = (timestamp: DOMHighResTimeStamp) => {
       rafId = requestAnimationFrame(takeCanvasSnapshots);
+      if (armed) return read();
       if (
         busy ||
         win.document.visibilityState === 'hidden' ||
@@ -588,7 +609,12 @@ export class CanvasManager {
       lastSnapshotTime = timestamp;
       glTagger.check();
       busy = true;
-      void snapshotCanvases().finally(() => (busy = false));
+      const root = win.document.documentElement;
+      if (!afterDraw || !root) return read();
+      armed = true;
+      // Trade-off: observing <html> can make page ResizeObserver callbacks that
+      // change layout run once more in the frames we sample.
+      afterDraw.observe(root);
     };
 
     const startTimeout = setTimeout(() => {
@@ -603,6 +629,7 @@ export class CanvasManager {
       glTagger.reset();
       clearTimeout(startTimeout);
       cancelAnimationFrame(rafId);
+      afterDraw?.disconnect();
       clearTimers();
       unwatch();
       worker?.terminate?.();
