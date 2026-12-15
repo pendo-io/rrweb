@@ -106,8 +106,12 @@ const taint = (...tainted: HTMLCanvasElement[]) =>
     if (tainted.includes(c as HTMLCanvasElement)) throwing();
     return bitmap as never;
   });
-const webgl = (canvas: HTMLCanvasElement, preserveDrawingBuffer: boolean) => {
-  const attrs = { preserveDrawingBuffer };
+const webgl = (
+  canvas: HTMLCanvasElement,
+  preserveDrawingBuffer: boolean,
+  alpha?: boolean,
+) => {
+  const attrs = { preserveDrawingBuffer, alpha };
   const gl = { getContextAttributes: () => attrs };
   Object.assign(canvas, { __context: 'webgl', getContext: () => gl });
 };
@@ -537,6 +541,39 @@ describe('CanvasManager FPS observer', () => {
     for (const id of [1, 2, 3]) reply({ id, status: 'unchanged' });
     expect(statuses()).toEqual(['1 webgl-blank webgl 100']);
   });
+
+  it.each([
+    [false, false, true],
+    [false, true, false],
+    [false, undefined, false],
+    [true, false, false],
+  ])(
+    'preserveDrawingBuffer %s, alpha %s: asks for opaque blanks %s',
+    async (preserve, alpha, opaque) => {
+      webgl(addCanvas(), preserve, alpha);
+      start();
+      await tick(1000);
+      expect(worker.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kind: 'encode',
+          skipBlank: !preserve,
+          opaque,
+        }),
+        [bitmap],
+      );
+      inlineWorker.mockImplementation(function () {
+        return {};
+      });
+      webgl(addCanvas(), preserve, alpha);
+      start();
+      await tick(2000);
+      expect(encoder.encode.mock.calls[0].slice(5)).toEqual([
+        !preserve,
+        Infinity,
+        opaque,
+      ]);
+    },
+  );
 
   it('never draws blank replies and keeps unreadable WebGL until the next full snapshot', async () => {
     webgl(addCanvas(), false);

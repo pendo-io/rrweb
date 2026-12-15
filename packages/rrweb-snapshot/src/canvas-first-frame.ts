@@ -4,6 +4,7 @@ import dom from '@rrweb/utils';
 import { is2DCanvasBlank, isShadowRoot } from './snapshot-utils';
 
 const FIRST_FRAME_BUDGET_MS = 30;
+const OPAQUE_BLACK = new Uint32Array(new Uint8Array([0, 0, 0, 255]).buffer)[0];
 let firstFrameWindowStart = 0;
 let firstFrameSpentMs = 0;
 // Set by snapshot(); canvases added after it get none, iframe documents get what it left.
@@ -100,6 +101,12 @@ export function canvasFirstFrame(
     const attrs = gl && callUnpatched(gl, 'getContextAttributes');
     const unreadableWebGL =
       (attrs as WebGLContextAttributes | null)?.preserveDrawingBuffer === false;
+    // An opaque canvas that was rendered all black from the start is reported
+    // as webgl-blank: an unreadable buffer and a black render look the same.
+    const blankPixel =
+      unreadableWebGL && (attrs as WebGLContextAttributes).alpha === false
+        ? OPAQUE_BLACK
+        : 0;
     const scale = Math.min(1, maxDimension / Math.max(width, height));
     const w = Math.max(1, Math.round(width * scale));
     const h = Math.max(1, Math.round(height * scale));
@@ -142,7 +149,7 @@ export function canvasFirstFrame(
     if (!ctx) return {};
     ctx.imageSmoothingQuality = 'high';
     callUnpatched(ctx, 'drawImage', image, 0, 0, w, h);
-    if (!is2DCanvasBlank(ctx.canvas)) {
+    if (!is2DCanvasBlank(ctx.canvas, blankPixel)) {
       return { rr_dataURL: ctx.canvas.toDataURL(type, quality) };
     }
     if (!unreadableWebGL) return {};

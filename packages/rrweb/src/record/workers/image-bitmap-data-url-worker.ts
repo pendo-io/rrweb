@@ -46,6 +46,7 @@ worker.onmessage = async function (e) {
         (data.dataURLOptions as DataURLOptions) || {},
         data.skipBlank === true,
         typeof data.maxBytes === 'number' ? data.maxBytes : undefined,
+        data.opaque === true,
       )),
       seq,
     });

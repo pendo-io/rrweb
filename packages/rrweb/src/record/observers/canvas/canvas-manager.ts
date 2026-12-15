@@ -241,13 +241,15 @@ export class CanvasManager {
     const unreadable = (id: number) =>
       statuses.get(id) === 'tainted' || statuses.get(id) === 'webgl-blank';
 
-    const isUnreadableWebGL = (canvas?: HTMLCanvasElement) => {
+    const unreadableWebGL = (canvas?: HTMLCanvasElement) => {
       const ctxName = (canvas as ICanvas | undefined)?.__context;
-      if (!canvas || (ctxName !== 'webgl' && ctxName !== 'webgl2'))
-        return false;
+      if (!canvas || (ctxName !== 'webgl' && ctxName !== 'webgl2')) return null;
       const gl = canvas.getContext(ctxName) as WebGLRenderingContext | null;
-      return gl?.getContextAttributes()?.preserveDrawingBuffer === false;
+      const attrs = gl?.getContextAttributes();
+      return attrs?.preserveDrawingBuffer === false ? attrs : null;
     };
+    const isUnreadableWebGL = (canvas?: HTMLCanvasElement) =>
+      !!unreadableWebGL(canvas);
 
     const onResponse = (data: CanvasWorkerResponse, isTimeout = false) => {
       const { id, status, reason, base64, type, width, height, seq } = (data ??
@@ -513,7 +515,9 @@ export class CanvasManager {
         const seq = ++requests;
         const round = lastSnapshotTime;
         inFlight.set(id, [width, height, seq]);
-        const skipBlank = isUnreadableWebGL(canvas);
+        const glAttrs = unreadableWebGL(canvas);
+        const skipBlank = !!glAttrs;
+        const opaque = glAttrs?.alpha === false;
         try {
           const bitmap = await createImageBitmap(canvas);
           if (worker) {
@@ -526,6 +530,7 @@ export class CanvasManager {
                 height,
                 dataURLOptions,
                 skipBlank,
+                opaque,
                 seq,
                 maxBytes: maxFrameBytes,
               },
@@ -556,6 +561,7 @@ export class CanvasManager {
                 dataURLOptions,
                 skipBlank,
                 maxFrameBytes,
+                opaque,
               ),
             );
           } finally {

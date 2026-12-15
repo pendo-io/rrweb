@@ -42,6 +42,7 @@ const emptyCanvas = (width: number, height: number) =>
 
 export class FrameEncoder {
   private lastBase64: Map<number, string> = new Map();
+  private sent = new Set<number>();
   private transparentBase64: Map<string, string> = new Map();
   private webpUnsupported = false;
   private steps: FrameCanvas[] = [];
@@ -57,6 +58,7 @@ export class FrameEncoder {
     { type, quality: q, maxDimension }: DataURLOptions = {},
     skipBlank = false,
     maxBytes = Infinity,
+    opaque = false,
   ): Promise<CanvasWorkerResponse> {
     const previous = this.queue;
     let done: () => void;
@@ -83,6 +85,9 @@ export class FrameEncoder {
       }
       ctx.clearRect(0, 0, size.width, size.height);
       this.drawScaled(ctx, source, width, height, size);
+      if (opaque && !this.sent.has(id) && this.isOpaqueBlack()) {
+        return { id, status: 'blank' };
+      }
       const blob = await this.toBlob(type, quality);
       if (!ALLOWED_TYPES.includes(blob.type)) throw new TypeError(blob.type);
       const base64 = encode(await blob.arrayBuffer());
@@ -105,6 +110,7 @@ export class FrameEncoder {
         data = encode(await out.arrayBuffer());
       }
       this.lastBase64.set(id, base64);
+      this.sent.add(id);
       return {
         id,
         status: 'frame',
@@ -131,6 +137,7 @@ export class FrameEncoder {
   public reset() {
     this.queue = this.queue.then(() => {
       this.lastBase64.clear();
+      this.sent.clear();
       this.transparentBase64.clear();
       this.steps = [];
     });
@@ -210,6 +217,18 @@ export class FrameEncoder {
     if (!data) return false;
     for (let i = 3; i < data.length; i += 4) {
       if (data[i] !== 255) return false;
+    }
+    return true;
+  }
+
+  private isOpaqueBlack(): boolean {
+    const { width, height } = this.canvas;
+    const ctx = this.canvas.getContext('2d');
+    const data = ctx?.getImageData?.(0, 0, width, height).data;
+    if (!data) return false;
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] | data[i + 1] | data[i + 2] || data[i + 3] !== 255)
+        return false;
     }
     return true;
   }

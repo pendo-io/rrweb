@@ -388,4 +388,170 @@ describe('record canvas FPS', () => {
       );
     },
   );
+
+  it('sends no picture of an empty opaque WebGL read, only one webgl-blank', async () => {
+    const ids = await page.evaluate(async () => {
+      const paint = (gl: WebGLRenderingContext) => {
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(10, 10, 20, 20);
+        gl.clearColor(1, 1, 1, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.disable(gl.SCISSOR_TEST);
+      };
+      const { record } = (window as any).rrweb;
+      performance.now = () => 0;
+      record({
+        emit: (window as any).emit,
+        recordCanvas: true,
+        sampling: { canvas: 4 },
+        dataURLOptions: { maxDimension: 480 },
+        canvasOptions: { forcePreserveDrawingBuffer: false },
+      });
+      const add = (id: string, attrs: WebGLContextAttributes) => {
+        const canvas = document.createElement('canvas');
+        Object.assign(canvas, { id, width: 200, height: 100 });
+        document.body.appendChild(canvas);
+        return canvas.getContext('webgl', attrs)!;
+      };
+      add('empty', { alpha: false });
+      const dark = add('dark', { alpha: false });
+      add('transparent', {});
+      add('readable', { alpha: false, preserveDrawingBuffer: true }).clear(0);
+      const read = window.createImageBitmap;
+      (window as any).createImageBitmap = (c: any, ...a: any[]) => {
+        if (c.id === 'dark') paint(dark);
+        return read(c, ...a);
+      };
+      await new Promise((r) => setTimeout(r, 100));
+      paint(dark);
+      record.takeFullSnapshot();
+      await new Promise((r) => setTimeout(r, 1500));
+      return Object.fromEntries(
+        ['empty', 'dark', 'transparent', 'readable'].map((id) => [
+          record.mirror.getId(document.getElementById(id)),
+          id,
+        ]),
+      );
+    });
+
+    const first: Record<string, unknown> = {};
+    const walk = (n: any) => {
+      if (n.tagName === 'canvas')
+        first[n.attributes.id] =
+          n.attributes.rr_canvasStatus ?? !!n.attributes.rr_dataURL;
+      (n.childNodes ?? []).forEach(walk);
+    };
+    const snapshot = events.filter((e) => e.type === EventType.FullSnapshot)[1];
+    walk(snapshot.data.node);
+    events = events.slice(events.indexOf(snapshot));
+    expect(first).toEqual({
+      empty: 'webgl-blank',
+      dark: true,
+      transparent: 'webgl-blank',
+      readable: true,
+    });
+    const frames = new Set(frameIds().map((id) => ids[id]));
+    expect([...frames].sort()).toEqual(['dark', 'readable']);
+    expect(
+      statuses()
+        .map((p) => `${ids[p.id]} ${p.reason}`)
+        .sort(),
+    ).toEqual(['empty webgl-blank', 'transparent webgl-blank']);
+  });
+
+  it.each([
+    [2401, 1501, 753],
+    [1201, 751, 377],
+  ])(
+    'sends a 1 px trace on black from an opaque WebGL canvas of %ix%i at y=%i',
+    async (width, height, y) => {
+      const id = await page.evaluate(
+        async (width, height, y) => {
+          const { record } = (window as any).rrweb;
+          record({
+            emit: (window as any).emit,
+            recordCanvas: true,
+            sampling: { canvas: 4 },
+            dataURLOptions: {
+              type: 'image/webp',
+              quality: 0.4,
+              maxDimension: 480,
+            },
+            canvasOptions: { forcePreserveDrawingBuffer: false },
+          });
+          const canvas = document.createElement('canvas');
+          Object.assign(canvas, { width, height });
+          document.body.appendChild(canvas);
+          const gl = canvas.getContext('webgl', { alpha: false })!;
+          const read = window.createImageBitmap;
+          (window as any).createImageBitmap = (c: any, ...a: any[]) => {
+            if (c === canvas) {
+              gl.clearColor(0, 0, 0, 1);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+              gl.enable(gl.SCISSOR_TEST);
+              gl.scissor(0, y, width, 1);
+              gl.clearColor(1, 1, 1, 1);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+              gl.disable(gl.SCISSOR_TEST);
+            }
+            return read(c, ...a);
+          };
+          await new Promise((r) => setTimeout(r, 1500));
+          return record.mirror.getId(canvas);
+        },
+        width,
+        height,
+        y,
+      );
+      expect(frameIds().filter((f) => f === id).length).toBeGreaterThan(0);
+      expect(statuses()).toEqual([]);
+    },
+  );
+
+  it('keeps sending an opaque WebGL canvas after it fades to black', async () => {
+    const id = await page.evaluate(async () => {
+      const { record } = (window as any).rrweb;
+      record({
+        emit: (window as any).emit,
+        recordCanvas: true,
+        sampling: { canvas: 4 },
+        dataURLOptions: { maxDimension: 480 },
+        canvasOptions: { forcePreserveDrawingBuffer: false },
+      });
+      const canvas = document.createElement('canvas');
+      Object.assign(canvas, { width: 200, height: 100 });
+      document.body.appendChild(canvas);
+      const gl = canvas.getContext('webgl', { alpha: false })!;
+      let level = 1;
+      const read = window.createImageBitmap;
+      (window as any).createImageBitmap = (c: any, ...a: any[]) => {
+        if (c === canvas) {
+          gl.clearColor(level / 2, level / 2, level, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        return read(c, ...a);
+      };
+      await new Promise((r) => setTimeout(r, 800));
+      level = 0;
+      record.addCustomEvent('black', {});
+      await new Promise((r) => setTimeout(r, 1200));
+      return record.mirror.getId(canvas);
+    });
+
+    const black = events.findIndex(
+      (e) => e.type === EventType.Custom && e.data.tag === 'black',
+    );
+    const framesIn = (list: eventWithTime[]) =>
+      list.filter(
+        (e) =>
+          e.type === EventType.IncrementalSnapshot &&
+          e.data.source === IncrementalSource.CanvasMutation &&
+          e.data.id === id,
+      ).length;
+    expect(framesIn(events.slice(0, black))).toBeGreaterThanOrEqual(1);
+    expect(framesIn(events.slice(black))).toBe(1);
+    expect(statuses()).toEqual([]);
+  });
 });

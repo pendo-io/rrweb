@@ -368,7 +368,10 @@ type PatchedGetImageData = {
   [ORIGINAL_ATTRIBUTE_NAME]: CanvasImageData['getImageData'];
 } & CanvasImageData['getImageData'];
 
-export function is2DCanvasBlank(canvas: HTMLCanvasElement): boolean {
+export function is2DCanvasBlank(
+  canvas: HTMLCanvasElement,
+  blankPixel = 0,
+): boolean {
   const ctx = canvas.getContext('2d');
   if (!ctx) return true;
 
@@ -397,7 +400,7 @@ export function is2DCanvasBlank(canvas: HTMLCanvasElement): boolean {
           Math.min(chunkSize, canvas.height - y),
         ).data.buffer,
       );
-      if (pixelBuffer.some((pixel) => pixel !== 0)) return false;
+      if (pixelBuffer.some((pixel) => pixel !== blankPixel)) return false;
     }
   }
   return true;
