@@ -1,7 +1,14 @@
 import { decode } from 'base64-arraybuffer';
 import { FrameEncoder } from '../../src/record/workers/frame-encoder';
 
+let draws: string[] = [];
+let created = 0;
+
 class FakeCanvas {
+  constructor(width = 1, height = 1) {
+    this.size = [width, height];
+    created++;
+  }
   encodes: Array<{ type?: string; quality?: number }> = [];
   types = ['image/webp', 'image/jpeg', 'image/png'];
   pixels = '';
@@ -9,12 +16,16 @@ class FakeCanvas {
   untouched = '';
   readback = true;
   reads = 0;
-  size = [1, 1];
+  smoothing = 'low';
+  resizes = 0;
+  size: number[];
   get width() {
     return this.size[0];
   }
   set width(w: number) {
     this.size[0] = w;
+    this.resizes++;
+    this.smoothing = 'low';
     this.pixels = '';
     this.drawn = false;
   }
@@ -23,14 +34,32 @@ class FakeCanvas {
   }
   set height(h: number) {
     this.size[1] = h;
+    this.resizes++;
+    this.smoothing = 'low';
     this.pixels = '';
     this.drawn = false;
   }
   getContext() {
+    const canvas = this;
     return {
-      drawImage: ({ label = '' }: { label?: string }) => {
+      get imageSmoothingQuality() {
+        return canvas.smoothing;
+      },
+      set imageSmoothingQuality(q: string) {
+        canvas.smoothing = q;
+      },
+      drawImage: (src: { label?: string; pixels?: string }, ...a: number[]) => {
+        const label = src.label ?? src.pixels ?? '';
         if (label === 'tainted') throw new DOMException('', 'SecurityError');
-        this.pixels = label;
+        const from =
+          src.label === undefined ? `${src.width}x${src.height}` : label;
+        const [dw, dh] = a.length > 4 ? [a[6], a[7]] : [a[2], a[3]];
+        const crop =
+          a.length > 4 && (a[2] !== src.width || a[3] !== src.height)
+            ? `[${a[2]}x${a[3]}]`
+            : '';
+        draws.push(`${from}${crop}>${dw}x${dh}:${this.smoothing}`);
+        this.pixels = label || this.pixels;
         this.drawn = true;
       },
       clearRect: () => (this.pixels = ''),
@@ -64,7 +93,14 @@ describe('FrameEncoder', () => {
   let canvas: FakeCanvas;
   let encoder: FrameEncoder;
   const run = (id: number, label: string, w = 10, h = 10, opts = {}, skip?) =>
-    encoder.encode(id, { label } as never, w, h, { ...WEBP, ...opts }, skip);
+    encoder.encode(
+      id,
+      { label, width: w, height: h } as never,
+      w,
+      h,
+      { ...WEBP, ...opts },
+      skip,
+    );
   beforeEach(() => {
     vi.stubGlobal('OffscreenCanvas', FakeCanvas);
     canvas = new FakeCanvas();
@@ -84,6 +120,189 @@ describe('FrameEncoder', () => {
     const frame = await run(1, 'a', w, h, { maxDimension });
     expect(frame).toMatchObject({ type: 'image/webp', width: w, height: h });
     expect(text(frame)).toBe(`${size}:a`);
+  });
+
+  describe('step downscale', () => {
+    const drawsOf = async (w: number, h: number, opts = {}) => {
+      await run(1, 'warm', w, h, opts);
+      draws = [];
+      await run(1, 'a', w, h, opts);
+      return draws;
+    };
+
+    it.each([
+      [
+        2400,
+        1500,
+        [
+          'a>1200x750',
+          '1200x750>600x375',
+          '600x375>960x600',
+          '960x600>480x300',
+        ],
+      ],
+      [
+        5000,
+        1,
+        [
+          'a>2500x1',
+          '2500x1>1250x1',
+          '1250x1>625x1',
+          '625x1>960x1',
+          '960x1>480x1',
+        ],
+      ],
+      [
+        1,
+        5000,
+        [
+          'a>1x2500',
+          '1x2500>1x1250',
+          '1x1250>1x625',
+          '1x625>1x960',
+          '1x960>1x480',
+        ],
+      ],
+      [
+        961,
+        600,
+        [
+          'a[960x600]>480x600',
+          'a[1x600]>1x600',
+          '481x600>960x600',
+          '960x600>480x300',
+        ],
+      ],
+      [
+        2401,
+        1501,
+        [
+          'a[2400x1500]>1200x750',
+          'a[1x1500]>1x750',
+          'a[2400x1]>1200x1',
+          'a[1x1]>1x1',
+          '1201x751[1200x750]>600x375',
+          '1201x751[1x750]>1x375',
+          '1201x751[1200x1]>600x1',
+          '1201x751[1x1]>1x1',
+          '601x376>960x600',
+          '960x600>480x300',
+        ],
+      ],
+      [
+        1919,
+        1199,
+        [
+          'a[1918x1198]>959x599',
+          'a[1x1198]>1x599',
+          'a[1918x1]>959x1',
+          'a[1x1]>1x1',
+          '960x600>480x300',
+        ],
+      ],
+      [
+        3841,
+        2161,
+        [
+          'a[3840x2160]>1920x1080',
+          'a[1x2160]>1x1080',
+          'a[3840x1]>1920x1',
+          'a[1x1]>1x1',
+          '1921x1081[1920x1080]>960x540',
+          '1921x1081[1x1080]>1x540',
+          '1921x1081[1920x1]>960x1',
+          '1921x1081[1x1]>1x1',
+          '961x541[960x540]>480x270',
+          '961x541[1x540]>1x270',
+          '961x541[960x1]>480x1',
+          '961x541[1x1]>1x1',
+          '481x271>960x540',
+          '960x540>480x270',
+        ],
+      ],
+      [
+        1201,
+        751,
+        [
+          'a[1200x750]>600x375',
+          'a[1x750]>1x375',
+          'a[1200x1]>600x1',
+          'a[1x1]>1x1',
+          '601x376>960x600',
+          '960x600>480x300',
+        ],
+      ],
+      [960, 600, ['a>480x300']],
+      [720, 450, ['a>960x600', '960x600>480x300']],
+      [481, 300, ['a>960x598', '960x598>480x299']],
+      [480, 300, ['a>480x300']],
+      [320, 180, ['a>320x180']],
+    ])(
+      'draws %ix%i in exact halves down to the picture size',
+      async (w, h, steps) => {
+        expect(await drawsOf(w, h)).toEqual(
+          steps.map(
+            (d, i) => `${d}:${i === steps.length - 1 ? 'high' : 'low'}`,
+          ),
+        );
+        expect(text(await run(2, 'b', w, h))).toMatch(/:b$/);
+      },
+    );
+
+    it('draws once without maxDimension', async () => {
+      const opts = { maxDimension: undefined };
+      expect(await drawsOf(2400, 1500, opts)).toEqual(['a>2400x1500:high']);
+    });
+
+    it('reuses the step canvases across frames until reset', async () => {
+      await run(1, 'a', 2400, 1500);
+      created = 0;
+      await run(2, 'b', 2400, 1500);
+      expect(created).toBe(0);
+      encoder.reset();
+      await run(1, 'd', 2400, 1500);
+      expect(created).toBe(4);
+    });
+
+    it('clears a reused step canvas before drawing a transparent frame', async () => {
+      await run(1, 'a', 2400, 1500);
+      expect(text(await run(1, '', 2400, 1500))).toBe('480x300:');
+    });
+
+    it('resizes a step canvas only when its size changes', async () => {
+      const steps = () => (encoder as any).steps as FakeCanvas[];
+      await run(1, 'a', 2400, 1500);
+      await run(2, 'b', 2400, 1500);
+      expect(steps().map((s) => s.resizes)).toEqual([0, 0, 0]);
+      await run(3, 'c', 2400, 1000);
+      expect(steps().map((s) => s.resizes)).toEqual([2, 2, 2]);
+    });
+
+    it('steps down again for frames shrunk to fit maxBytes', async () => {
+      canvas.convertToBlob = async () => {
+        const { width: w, height: h, pixels } = canvas;
+        const body = `${w}x${h}:${pixels}`.padEnd(w * h, '.');
+        return new Blob([body], { type: 'image/webp' });
+      };
+      draws = [];
+      const frame = await encoder.encode(
+        1,
+        { label: 'a', width: 2400, height: 1500 } as never,
+        2400,
+        1500,
+        WEBP,
+        false,
+        36000,
+      );
+      expect(text(frame).split('.')[0]).toBe('187x117:a');
+      expect(draws.slice(-5)).toEqual([
+        '1200x750>600x375:low',
+        '600x375[600x374]>300x187:low',
+        '600x375[600x1]>300x1:low',
+        '300x188>374x234:low',
+        '374x234>187x117:high',
+      ]);
+    });
   });
 
   it('encodes overlapping requests one at a time', async () => {

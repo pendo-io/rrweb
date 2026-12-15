@@ -21,6 +21,12 @@ function callUnpatched<T>(target: T, key: keyof T, ...args: unknown[]) {
   return (fn.__rrweb_original__ ?? fn).apply(target, args);
 }
 
+function scratchContext(doc: Document, width: number, height: number) {
+  const scratch = doc.createElement('canvas');
+  Object.assign(scratch, { width, height, __rrwebScratch: true });
+  return scratch.getContext('2d');
+}
+
 export function resetFirstFrameSlots(
   maxCanvases = 0,
   doc?: Document,
@@ -97,13 +103,47 @@ export function canvasFirstFrame(
     const scale = Math.min(1, maxDimension / Math.max(width, height));
     const w = Math.max(1, Math.round(width * scale));
     const h = Math.max(1, Math.round(height * scale));
-    const scratch = canvas.ownerDocument.createElement('canvas');
-    Object.assign(scratch, { width: w, height: h, __rrwebScratch: true });
-    const ctx = scratch.getContext('2d');
+    let [image, sw, sh]: [HTMLCanvasElement, number, number] = [
+      canvas,
+      width,
+      height,
+    ];
+    const sizes: [number, number, number, number, number, number][] = [];
+    while (sw > w * 2 || sh > h * 2) {
+      const [nw, nh] = [
+        sw > w * 2 ? Math.floor(sw / 2) : sw,
+        sh > h * 2 ? Math.floor(sh / 2) : sh,
+      ];
+      const [ew, eh] = [nw === sw ? 0 : sw % 2, nh === sh ? 0 : sh % 2];
+      sizes.push([
+        nw,
+        nh,
+        nw === sw ? sw : nw * 2,
+        nh === sh ? sh : nh * 2,
+        ew,
+        eh,
+      ]);
+      [sw, sh] = [nw + ew, nh + eh];
+    }
+    const [dw, dh] = [sw > w ? w * 2 : w, sh > h ? h * 2 : h];
+    if (dw !== sw || dh !== sh) sizes.push([dw, dh, sw, sh, 0, 0]);
+    for (const [stepW, stepH, srcW, srcH, ew, eh] of sizes) {
+      const step = scratchContext(canvas.ownerDocument, stepW + ew, stepH + eh);
+      if (!step) return {};
+      const draw = (...args: number[]) =>
+        callUnpatched(step, 'drawImage', image, ...args);
+      draw(0, 0, srcW, srcH, 0, 0, stepW, stepH);
+      if (ew) draw(srcW, 0, 1, srcH, stepW, 0, 1, stepH);
+      if (eh) draw(0, srcH, srcW, 1, 0, stepH, stepW, 1);
+      if (ew && eh) draw(srcW, srcH, 1, 1, stepW, stepH, 1, 1);
+      image = step.canvas;
+    }
+    const ctx = scratchContext(canvas.ownerDocument, w, h);
     if (!ctx) return {};
-    callUnpatched(ctx, 'drawImage', canvas, 0, 0, w, h);
-    if (!is2DCanvasBlank(scratch)) {
-      return { rr_dataURL: scratch.toDataURL(type, quality) };
+    ctx.imageSmoothingQuality = 'high';
+    callUnpatched(ctx, 'drawImage', image, 0, 0, w, h);
+    if (!is2DCanvasBlank(ctx.canvas)) {
+      return { rr_dataURL: ctx.canvas.toDataURL(type, quality) };
     }
     if (!unreadableWebGL) return {};
     firstFrameSlots++;
