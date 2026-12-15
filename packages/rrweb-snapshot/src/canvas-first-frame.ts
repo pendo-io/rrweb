@@ -79,6 +79,18 @@ export function releaseFirstFrameSlot({ width, height }: HTMLCanvasElement) {
   if (width && height) firstFrameSlots++;
 }
 
+function tagExistingWebGL(canvas: HTMLCanvasElement) {
+  try {
+    for (const name of ['webgl2', 'webgl'])
+      if (callUnpatched(canvas, 'getContext', name)) {
+        (canvas as ICanvas).__context = name;
+        return;
+      }
+  } catch {
+    return;
+  }
+}
+
 export function canvasFirstFrame(
   canvas: HTMLCanvasElement,
   { type, quality, maxDimension = 0 }: DataURLOptions,
@@ -94,19 +106,6 @@ export function canvasFirstFrame(
     return { rr_canvasStatus: 'deferred' };
   }
   try {
-    const context = (canvas as ICanvas).__context;
-    const gl =
-      /^webgl2?$/.test(context) &&
-      (canvas.getContext(context) as WebGLRenderingContext);
-    const attrs = gl && callUnpatched(gl, 'getContextAttributes');
-    const unreadableWebGL =
-      (attrs as WebGLContextAttributes | null)?.preserveDrawingBuffer === false;
-    // An opaque canvas that was rendered all black from the start is reported
-    // as webgl-blank: an unreadable buffer and a black render look the same.
-    const blankPixel =
-      unreadableWebGL && (attrs as WebGLContextAttributes).alpha === false
-        ? OPAQUE_BLACK
-        : 0;
     const scale = Math.min(1, maxDimension / Math.max(width, height));
     const w = Math.max(1, Math.round(width * scale));
     const h = Math.max(1, Math.round(height * scale));
@@ -149,7 +148,23 @@ export function canvasFirstFrame(
     if (!ctx) return {};
     ctx.imageSmoothingQuality = 'high';
     callUnpatched(ctx, 'drawImage', image, 0, 0, w, h);
-    if (!is2DCanvasBlank(ctx.canvas, blankPixel)) {
+    let blank = is2DCanvasBlank(ctx.canvas);
+    if (!('__context' in canvas) && !blank) tagExistingWebGL(canvas);
+    const context = (canvas as ICanvas).__context;
+    const gl =
+      /^webgl2?$/.test(context) &&
+      (canvas.getContext(context) as WebGLRenderingContext);
+    const attrs = gl && callUnpatched(gl, 'getContextAttributes');
+    const unreadableWebGL =
+      (attrs as WebGLContextAttributes | null)?.preserveDrawingBuffer === false;
+    // An opaque canvas that was rendered all black from the start is reported
+    // as webgl-blank: an unreadable buffer and a black render look the same.
+    const blankPixel =
+      unreadableWebGL && (attrs as WebGLContextAttributes).alpha === false
+        ? OPAQUE_BLACK
+        : 0;
+    if (blankPixel) blank = is2DCanvasBlank(ctx.canvas, blankPixel);
+    if (!blank) {
       return { rr_dataURL: ctx.canvas.toDataURL(type, quality) };
     }
     if (!unreadableWebGL) return {};
