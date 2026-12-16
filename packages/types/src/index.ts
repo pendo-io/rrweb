@@ -599,6 +599,7 @@ export type ImageBitmapDataURLWorkerParams = {
   height: number;
   dataURLOptions: DataURLOptions;
   skipBlank?: boolean;
+  opaque?: boolean;
   seq?: number;
   maxBytes?: number;
 };

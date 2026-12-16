@@ -67,7 +67,9 @@ class FakeCanvas {
         getImageData: (_x: number, _y: number, w: number, h: number) => {
           this.reads++;
           const all = new Uint8ClampedArray(this.width * this.height * 4);
-          all.fill(this.pixels ? 255 : 0);
+          const black = this.pixels === '#000';
+          all.fill(this.pixels && !black ? 255 : 0);
+          if (black) for (let i = 3; i < all.length; i += 4) all[i] = 255;
           if (this.pixels.startsWith('~')) all[3] = 128;
           if (this.pixels.endsWith('~')) all[all.length - 1] = 128;
           return { data: all.subarray(0, w * h * 4) };
@@ -302,6 +304,61 @@ describe('FrameEncoder', () => {
         '300x188>374x234:low',
         '374x234>187x117:high',
       ]);
+    });
+  });
+
+  describe('opaque blank', () => {
+    const opaque = (label: string, on = true, skip = true) =>
+      encoder.encode(1, { label } as never, 10, 10, WEBP, skip, Infinity, on);
+
+    it.each([
+      [
+        true,
+        true,
+        '#000,#000,a,#000,#000,a,#000 dot,#000',
+        'blank,blank,frame,frame,unchanged,frame,frame,frame',
+      ],
+      [true, false, '#000,a,#000', 'blank,frame,frame'],
+      [false, true, '#000,a,#000', 'frame,frame,frame'],
+    ])(
+      'opaque %s, skipBlank %s: %s -> %s',
+      async (on, skip, labels, expected) => {
+        const statuses = [];
+        for (const label of labels.split(','))
+          statuses.push((await opaque(label, on, skip)).status);
+        expect(statuses.join()).toBe(expected);
+      },
+    );
+
+    it('decides on the pixels, not on the encoded bytes', async () => {
+      let n = 0;
+      canvas.convertToBlob = async () =>
+        new Blob([`n${n++}`], { type: 'image/webp' });
+      const statuses = [];
+      for (const label of ['#000', '#000 dot', '#000'])
+        statuses.push((await opaque(label)).status);
+      expect(statuses.join()).toBe('blank,frame,frame');
+      expect(n).toBe(3);
+    });
+
+    it('keeps sending black after forget once a frame was sent', async () => {
+      const statuses = [];
+      statuses.push((await opaque('a')).status);
+      encoder.forget(1);
+      statuses.push((await opaque('#000')).status);
+      encoder.reset();
+      statuses.push((await opaque('#000')).status);
+      expect(statuses.join()).toBe('frame,frame,blank');
+    });
+
+    it('does not encode an opaque blank', async () => {
+      await opaque('#000');
+      expect(canvas.encodes).toHaveLength(1);
+    });
+
+    it('sends the frame without pixel readback', async () => {
+      canvas.readback = false;
+      expect(await opaque('#000')).toMatchObject({ status: 'frame' });
     });
   });
 
@@ -584,6 +641,14 @@ describe('canvas worker', () => {
     await send({ bitmap: blank(), skipBlank: true });
     await send({ bitmap: blank(), skipBlank: 'yes' });
     expect(posted.map((m) => m.status).join()).toBe('frame,blank,frame');
+  });
+
+  it('takes opaque blanks only when asked', async () => {
+    const black = () => ({ label: '#000', close: vi.fn() });
+    const opts = { skipBlank: true, bitmap: black() };
+    await send({ ...opts, opaque: true });
+    await send({ ...opts, id: 2, bitmap: black(), opaque: 'yes' });
+    expect(posted.map((m) => m.status).join()).toBe('blank,frame');
   });
 
   it('replies with an error without OffscreenCanvas', async () => {
