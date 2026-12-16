@@ -544,7 +544,7 @@ iframe.contentDocument.querySelector('center').clientHeight
         type: 'image/webp',
         size: [480, 240],
       });
-      expect(reads).toEqual(['big', 'other']);
+      expect(reads).toEqual(['big', 'other', 'other', 'other', 'other']);
     });
 
     it('keeps the aspect ratio of thin canvases and never upscales', async () => {

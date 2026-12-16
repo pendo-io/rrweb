@@ -14,7 +14,12 @@ export type FrameCanvas = {
     id: '2d',
   ):
     | (Pick<CanvasRenderingContext2D, 'drawImage' | 'clearRect'> &
-        Partial<Pick<CanvasRenderingContext2D, 'getImageData'>>)
+        Partial<
+          Pick<
+            CanvasRenderingContext2D,
+            'getImageData' | 'imageSmoothingQuality'
+          >
+        >)
     | null;
   convertToBlob?: (o: { type?: string; quality?: number }) => Promise<Blob>;
   toBlob?: (cb: (b: Blob | null) => void, type?: string, q?: number) => void;
@@ -39,6 +44,7 @@ export class FrameEncoder {
   private lastBase64: Map<number, string> = new Map();
   private transparentBase64: Map<string, string> = new Map();
   private webpUnsupported = false;
+  private steps: FrameCanvas[] = [];
   private queue: Promise<void> = Promise.resolve();
 
   constructor(private canvas: FrameCanvas) {}
@@ -76,7 +82,7 @@ export class FrameEncoder {
         this.transparentBase64.set(key, encode(await blank.arrayBuffer()));
       }
       ctx.clearRect(0, 0, size.width, size.height);
-      ctx.drawImage(source, 0, 0, size.width, size.height);
+      this.drawScaled(ctx, source, width, height, size);
       const blob = await this.toBlob(type, quality);
       if (!ALLOWED_TYPES.includes(blob.type)) throw new TypeError(blob.type);
       const base64 = encode(await blob.arrayBuffer());
@@ -94,7 +100,7 @@ export class FrameEncoder {
         size = fitToMaxDimension(size.width * scale, size.height * scale);
         this.canvas.width = size.width;
         this.canvas.height = size.height;
-        ctx.drawImage(source, 0, 0, size.width, size.height);
+        this.drawScaled(ctx, source, width, height, size);
         out = await this.toBlob(type, quality);
         data = encode(await out.arrayBuffer());
       }
@@ -126,7 +132,63 @@ export class FrameEncoder {
     this.queue = this.queue.then(() => {
       this.lastBase64.clear();
       this.transparentBase64.clear();
+      this.steps = [];
     });
+  }
+
+  private drawScaled(
+    ctx: NonNullable<ReturnType<FrameCanvas['getContext']>>,
+    source: CanvasImageSource,
+    sw: number,
+    sh: number,
+    { width, height }: { width: number; height: number },
+  ) {
+    let image = source;
+    let i = 0;
+    const drawStep = (
+      w: number,
+      h: number,
+      srcW: number,
+      srcH: number,
+      edgeW = 0,
+      edgeH = 0,
+    ) => {
+      let step = this.steps[i];
+      if (!step) step = emptyCanvas(w + edgeW, h + edgeH) as FrameCanvas;
+      else if (step.width !== w + edgeW || step.height !== h + edgeH)
+        Object.assign(step, { width: w + edgeW, height: h + edgeH });
+      this.steps[i++] = step;
+      const stepCtx = step.getContext('2d');
+      if (!stepCtx) throw new Error('no 2d context');
+      stepCtx.clearRect(0, 0, w + edgeW, h + edgeH);
+      stepCtx.drawImage(image, 0, 0, srcW, srcH, 0, 0, w, h);
+      if (edgeW) stepCtx.drawImage(image, srcW, 0, 1, srcH, w, 0, 1, h);
+      if (edgeH) stepCtx.drawImage(image, 0, srcH, srcW, 1, 0, h, w, 1);
+      if (edgeW && edgeH)
+        stepCtx.drawImage(image, srcW, srcH, 1, 1, w, h, 1, 1);
+      image = step as CanvasImageSource;
+    };
+    while (sw > width * 2 || sh > height * 2) {
+      const [nw, nh] = [
+        sw > width * 2 ? Math.floor(sw / 2) : sw,
+        sh > height * 2 ? Math.floor(sh / 2) : sh,
+      ];
+      const [ew, eh] = [nw === sw ? 0 : sw % 2, nh === sh ? 0 : sh % 2];
+      drawStep(
+        nw,
+        nh,
+        nw === sw ? sw : nw * 2,
+        nh === sh ? sh : nh * 2,
+        ew,
+        eh,
+      );
+      [sw, sh] = [nw + ew, nh + eh];
+    }
+    const dw = sw > width ? width * 2 : width;
+    const dh = sh > height ? height * 2 : height;
+    if (dw !== sw || dh !== sh) drawStep(dw, dh, sw, sh);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(image, 0, 0, width, height);
   }
 
   // Without WebP (Safari), opaque frames use JPEG because PNG is too big for
