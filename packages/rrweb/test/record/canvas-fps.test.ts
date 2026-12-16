@@ -98,6 +98,35 @@ describe('record canvas FPS', () => {
     ]);
   });
 
+  it('captures every pre-existing WebGL canvas whose animation starts after recording', async () => {
+    const ids = await page.evaluate(async () => {
+      const gls = [0, 1].map(
+        () =>
+          document.body
+            .appendChild(document.createElement('canvas'))
+            .getContext('webgl')!,
+      );
+      (window as any).start({ initialSnapshotDelayMs: 0 });
+      await new Promise((r) => setTimeout(r, 300));
+      let n = 0;
+      (function draw() {
+        n++;
+        gls.forEach((gl) => {
+          gl.clearColor((n % 200) / 200, 0.5, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+        });
+        requestAnimationFrame(draw);
+      })();
+      await new Promise((r) => setTimeout(r, 1500));
+      const { mirror } = (window as any).rrweb.record;
+      return gls.map((gl) => mirror.getId(gl.canvas));
+    });
+
+    expect(statuses()).toEqual([]);
+    for (const id of ids)
+      expect(frameIds().filter((f) => f === id).length).toBeGreaterThan(2);
+  });
+
   it('takes the draw wrappers off once pre-existing contexts are tagged; later contexts still tagged', async () => {
     const result = await page.evaluate(async () => {
       const native = () =>

@@ -232,19 +232,25 @@ describe('CanvasManager FPS observer', () => {
     expect(vi.mocked(createImageBitmap).mock.calls).toEqual([[first], [first]]);
   });
 
-  it('creates one bitmap at a time and never overlaps ticks', async () => {
+  it('reads every canvas of a sample together and never overlaps ticks', async () => {
     addCanvas();
     addCanvas();
-    let resolve = (_: unknown) => undefined;
+    const resolvers: ((b: unknown) => void)[] = [];
     vi.mocked(createImageBitmap).mockImplementation(
-      () => new Promise((r) => (resolve = r)),
+      () => new Promise((r) => resolvers.push(r)),
     );
     start({}, 8);
     await tick(1000, 2000);
-    expect(createImageBitmap).toHaveBeenCalledTimes(1);
-    resolve(bitmap);
-    await tick(2001);
     expect(createImageBitmap).toHaveBeenCalledTimes(2);
+    resolvers.splice(0).forEach((r) => r(bitmap));
+    await tick(2001);
+    [1, 2].forEach((id) => reply({ id, status: 'unchanged' }));
+    await tick(2002);
+    expect(
+      [createImageBitmap, worker.postMessage].map(
+        (f) => vi.mocked(f).mock.calls.length,
+      ),
+    ).toEqual([4, 2]);
   });
 
   it('forgets removed canvases and resets on full snapshot', async () => {
@@ -313,19 +319,19 @@ describe('CanvasManager FPS observer', () => {
     expect(mutationCb).not.toHaveBeenCalled();
   });
 
-  it('stops sampling the remaining canvases when stopped mid-tick', async () => {
+  it('drops the reads of a tick stopped mid-way', async () => {
     addCanvas();
     addCanvas();
-    let resolve = (_: unknown) => undefined;
+    const resolvers: ((b: unknown) => void)[] = [];
     vi.mocked(createImageBitmap).mockImplementation(
-      () => new Promise((r) => (resolve = r)),
+      () => new Promise((r) => resolvers.push(r)),
     );
     start();
     await tick(1000);
     manager.reset();
-    resolve(bitmap);
+    resolvers.forEach((r) => r(bitmap));
     await tick(1001);
-    expect(createImageBitmap).toHaveBeenCalledTimes(1);
+    expect([encodes(), bitmap.close.mock.calls.length]).toEqual([0, 2]);
   });
 
   it.each([undefined, 0, -1, 2.5, NaN, '3'])(
@@ -528,6 +534,15 @@ describe('CanvasManager FPS observer', () => {
       '1 tainted 2d 100',
       '1 readable 2d 100',
     ]);
+  });
+
+  it('keeps the read-time decision: a blank read taken before the canvas is tagged is not webgl-blank', async () => {
+    const canvas = addCanvas();
+    start();
+    await tick(1000);
+    webgl(canvas, false);
+    reply({ status: 'blank' });
+    expect(statuses()).toEqual([]);
   });
 
   it('reports blank WebGL canvases without preserveDrawingBuffer only', async () => {
@@ -1863,5 +1878,117 @@ describe('WebGL context tagger', () => {
     expect([lib.mock.calls.length, '__context' in canvas]).toEqual([1, false]);
     natives.get(gl.webgl.prototype)!.drawArrays = lib;
     expect(wrapped()).toBe(0);
+  });
+});
+
+describe('CanvasManager read after the page draws', () => {
+  let observers: { cb: () => void; observed: Element[] }[];
+  const fire = async () => {
+    observers.forEach((o) => o.observed.length && o.cb());
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+  };
+  beforeEach(() => {
+    observers = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observed: Element[] = [];
+        constructor(public cb: () => void) {
+          observers.push(this);
+        }
+        observe(el: Element) {
+          this.observed.push(el);
+        }
+        disconnect() {
+          this.observed = [];
+        }
+      },
+    );
+  });
+
+  it('reads in a one-shot ResizeObserver callback on the root, not in rAF', async () => {
+    addCanvas();
+    start();
+    await tick(1000);
+    expect([observers.length, encodes()]).toEqual([1, 0]);
+    expect(observers[0].observed).toEqual([document.documentElement]);
+    await fire();
+    expect(encodes()).toBe(1);
+    expect(observers[0].observed).toEqual([]);
+    await tick(1100);
+    expect(observers[0].observed).toEqual([]);
+    reply({ status: 'unchanged' });
+    await tick(1500);
+    await fire();
+    expect([observers.length, encodes()]).toEqual([1, 2]);
+  });
+
+  it('reads on the next rAF when the observer has not fired', async () => {
+    addCanvas();
+    start();
+    await tick(1000);
+    expect(encodes()).toBe(0);
+    await tick(1016);
+    expect(encodes()).toBe(1);
+    expect(observers[0].observed).toEqual([]);
+  });
+
+  it('reads in rAF without ResizeObserver', async () => {
+    vi.stubGlobal('ResizeObserver', undefined);
+    addCanvas();
+    start();
+    await tick(1000);
+    expect(encodes()).toBe(1);
+  });
+
+  it('stops observing on reset', async () => {
+    addCanvas();
+    start();
+    await tick(1000);
+    manager.reset();
+    expect(observers[0].observed).toEqual([]);
+    await tick(1016);
+    expect(encodes()).toBe(0);
+  });
+
+  it('skips hidden tabs without observing', async () => {
+    addCanvas();
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    visibility.mockReturnValue('hidden');
+    start();
+    await tick(1000);
+    visibility.mockRestore();
+    expect(observers[0].observed).toEqual([]);
+    expect(createImageBitmap).not.toHaveBeenCalled();
+  });
+
+  it('starts every canvas read of a sample before awaiting any', async () => {
+    [1, 2, 3].forEach(() => addCanvas());
+    vi.mocked(createImageBitmap).mockReturnValue(new Promise(() => undefined));
+    start();
+    await tick(1000);
+    observers[0].cb();
+    expect(createImageBitmap).toHaveBeenCalledTimes(3);
+  });
+
+  it('reports a failed read while an earlier one is pending, with no unhandled rejection', async () => {
+    const rejections = vi.fn();
+    process.on('unhandledRejection', rejections);
+    addCanvas();
+    const tainted = addCanvas();
+    vi.mocked(createImageBitmap).mockImplementation((c) =>
+      c === tainted
+        ? Promise.reject(new DOMException('', 'SecurityError'))
+        : new Promise((r) => setTimeout(() => r(bitmap as never), 10)),
+    );
+    start();
+    await tick(1000);
+    await fire();
+    await new Promise((r) => setImmediate(r));
+    vi.advanceTimersByTime(10);
+    await fire();
+    process.off('unhandledRejection', rejections);
+    expect(rejections).not.toHaveBeenCalled();
+    expect([encodedIds(), sent()]).toEqual([[1], ['2 tainted']]);
   });
 });
