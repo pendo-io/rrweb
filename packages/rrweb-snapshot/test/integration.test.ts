@@ -494,8 +494,13 @@ iframe.contentDocument.querySelector('center').clientHeight
           new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         ${setup}
         const reads = [];
+        let scans = 0;
         const { toDataURL } = HTMLCanvasElement.prototype;
-        const { drawImage } = CanvasRenderingContext2D.prototype;
+        const { drawImage, getImageData } = CanvasRenderingContext2D.prototype;
+        CanvasRenderingContext2D.prototype.getImageData = function (...a) {
+          scans++;
+          return getImageData.apply(this, a);
+        };
         HTMLCanvasElement.prototype.toDataURL = function (...a) {
           reads.push(this.id || 'other');
           return toDataURL.apply(this, a);
@@ -509,6 +514,7 @@ iframe.contentDocument.querySelector('center').clientHeight
         )});
         HTMLCanvasElement.prototype.toDataURL = toDataURL;
         CanvasRenderingContext2D.prototype.drawImage = drawImage;
+        CanvasRenderingContext2D.prototype.getImageData = getImageData;
         const canvases = {};
         const walk = async (n) => {
           if (n.tagName === 'canvas') {
@@ -529,7 +535,7 @@ iframe.contentDocument.querySelector('center').clientHeight
           for (const child of n.childNodes || []) await walk(child);
         };
         await walk(snap);
-        return { canvases, reads, expected: window.expected };
+        return { canvases, reads, scans, expected: window.expected };
       })()`)) as Record<string, any>;
     }
 
@@ -545,6 +551,11 @@ iframe.contentDocument.querySelector('center').clientHeight
         size: [480, 240],
       });
       expect(reads).toEqual(['big', 'other', 'other', 'other', 'other']);
+    });
+
+    it('scans a first picture for blankness once', async () => {
+      const { scans } = await firstFrames(`draw(add('a', 40, 20));`);
+      expect(scans).toBe(1);
     });
 
     it('keeps the aspect ratio of thin canvases and never upscales', async () => {

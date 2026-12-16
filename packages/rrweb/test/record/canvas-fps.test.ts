@@ -127,6 +127,158 @@ describe('record canvas FPS', () => {
       expect(frameIds().filter((f) => f === id).length).toBeGreaterThan(2);
   });
 
+  it('learns a static WebGL context from before recording from its first picture, and never gives a context to a canvas without one', async () => {
+    const result = await page.evaluate(() => {
+      const win = window as any;
+      const { getContext } = HTMLCanvasElement.prototype;
+      const probes: string[] = [];
+      HTMLCanvasElement.prototype.getContext = function (
+        this: HTMLCanvasElement,
+        ...args: Parameters<typeof getContext>
+      ) {
+        if (win.snapshotting && this.id) probes.push(`${this.id} ${args[0]}`);
+        return getContext.apply(this, args);
+      } as typeof getContext;
+      const add = (id: string) =>
+        Object.assign(
+          document.body.appendChild(document.createElement('canvas')),
+          { id, width: 40, height: 20 },
+        );
+      const draw = (gl: WebGLRenderingContext) => {
+        gl.clearColor(0, 0.5, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      };
+      draw(add('gl2').getContext('webgl2', { alpha: false })!);
+      draw(add('gl1').getContext('webgl', { alpha: false })!);
+      draw(add('clear').getContext('webgl2')!);
+      add('2d').getContext('2d')!.fillRect(0, 0, 10, 10);
+      add('none');
+      return new Promise((resolve) =>
+        setTimeout(() => {
+          const { now } = performance;
+          performance.now = () => 0;
+          win.snapshotting = true;
+          win.rrweb.record({
+            emit: win.emit,
+            recordCanvas: true,
+            sampling: { canvas: 4 },
+            dataURLOptions: { maxDimension: 480 },
+            canvasOptions: { initialSnapshotDelayMs: 60_000 },
+          });
+          win.rrweb.record.takeFullSnapshot();
+          win.snapshotting = false;
+          performance.now = now;
+          const tags = ['gl2', 'gl1', 'clear', '2d', 'none'].map(
+            (id) => (document.getElementById(id) as any).__context ?? null,
+          );
+          const none = document.getElementById('none') as HTMLCanvasElement;
+          resolve({ tags, probes, noneTakes2d: !!none.getContext('2d') });
+        }, 200),
+      );
+    });
+
+    expect(result).toEqual({
+      tags: ['webgl2', 'webgl', null, null, null],
+      probes: [
+        ...['gl2 webgl2', 'gl2 webgl2', 'gl1 webgl2', 'gl1 webgl', 'gl1 webgl'],
+        ...['2d webgl2', '2d webgl'],
+        ...['gl2 webgl2', 'gl1 webgl', '2d webgl2', '2d webgl'],
+      ],
+      noneTakes2d: true,
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const canvases = (n: any): any[] =>
+      n.tagName === 'canvas'
+        ? [n.attributes]
+        : (n.childNodes ?? []).flatMap(canvases);
+    const snapshot = events.find((e) => e.type === EventType.FullSnapshot)!;
+    expect(
+      canvases(snapshot.data.node).map(
+        ({ id, rr_canvasStatus, rr_dataURL }) =>
+          `${id}:${rr_canvasStatus ?? (rr_dataURL ? 'picture' : '-')}`,
+      ),
+    ).toEqual([
+      'gl2:webgl-blank',
+      'gl1:webgl-blank',
+      'clear:-',
+      '2d:picture',
+      'none:-',
+    ]);
+  });
+
+  it('keeps the first picture of an OffscreenCanvas placeholder', async () => {
+    await page.evaluate(async () => {
+      const canvas = document.body.appendChild(
+        document.createElement('canvas'),
+      );
+      Object.assign(canvas, { width: 40, height: 20 });
+      const ctx = canvas.transferControlToOffscreen().getContext('2d')!;
+      ctx.fillStyle = '#f00';
+      ctx.fillRect(0, 0, 40, 20);
+      (window as any).rrweb.record({
+        emit: (window as any).emit,
+        recordCanvas: true,
+        sampling: { canvas: 4 },
+        dataURLOptions: { maxDimension: 480 },
+        canvasOptions: { initialSnapshotDelayMs: 60_000 },
+      });
+      await new Promise((r) => setTimeout(r, 100));
+      (window as any).rrweb.record.takeFullSnapshot();
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    const picture = (n: any): unknown[] =>
+      n.tagName === 'canvas'
+        ? [n.attributes.rr_dataURL ?? n.attributes.rr_canvasStatus ?? null]
+        : (n.childNodes ?? []).flatMap(picture);
+    const snapshot = events.filter((e) => e.type === EventType.FullSnapshot)[1];
+    expect(picture(snapshot.data.node)).toEqual([
+      expect.stringMatching(/^data:image\//),
+    ]);
+    expect(statuses()).toEqual([]);
+  });
+
+  it('samples a static WebGL canvas from before recording as unreadable WebGL', async () => {
+    const skipBlank = await page.evaluate(async () => {
+      const win = window as any;
+      const sent: Record<string, boolean> = {};
+      for (const alpha of [false, true]) {
+        const canvas = document.body.appendChild(
+          document.createElement('canvas'),
+        );
+        canvas.id = `alpha-${alpha}`;
+        const gl = canvas.getContext('webgl2', { alpha })!;
+        gl.clearColor(0, 0.5, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      const { now } = performance;
+      performance.now = () => 0;
+      win.rrweb.record({
+        emit: win.emit,
+        recordCanvas: true,
+        sampling: { canvas: 4 },
+        dataURLOptions: { maxDimension: 480 },
+        canvasOptions: {
+          initialSnapshotDelayMs: 0,
+          workerFactory: () => ({
+            postMessage: (m: any) => {
+              if (m.kind !== 'encode') return;
+              const id = win.rrweb.record.mirror.getNode(m.id).id;
+              sent[id] = m.skipBlank;
+              m.bitmap.close();
+            },
+            terminate: () => undefined,
+          }),
+        },
+      });
+      performance.now = now;
+      await new Promise((r) => setTimeout(r, 600));
+      return sent;
+    });
+
+    expect(skipBlank).toEqual({ 'alpha-false': true, 'alpha-true': false });
+  });
+
   it('takes the draw wrappers off once pre-existing contexts are tagged; later contexts still tagged', async () => {
     const result = await page.evaluate(async () => {
       const native = () =>
