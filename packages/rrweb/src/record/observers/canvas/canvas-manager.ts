@@ -34,6 +34,8 @@ const DEFAULT_MAX_CANVASES = 5;
 const WORKER_TIMEOUT_MS = 5000;
 const MAX_WORKER_TIMEOUTS = 3;
 const HIDDEN_RECHECK_MS = 2000;
+const ANIMATED_MS = 50;
+const noop = () => undefined;
 
 export type RafStamps = { latestId: number; invokeId: number | null };
 
@@ -189,7 +191,48 @@ export class CanvasManager {
       blockSelector,
       forcePreserveDrawingBuffer,
     );
-    const glTagger = initWebGLContextTagger(win);
+    const afterDraws: Map<
+      number,
+      { read: Promise<ImageBitmap>; width: number; height: number }
+    > = new Map();
+    const dropAfterDraw = (id: number) => {
+      afterDraws.get(id)?.read.then((b) => b.close(), noop);
+      afterDraws.delete(id);
+    };
+    const blank: Set<number> = new Set();
+    const glTagger = initWebGLContextTagger(win, {
+      isUnreadable: (canvas) => !!unreadableWebGL(canvas),
+      onDraw: (canvas) => {
+        const id = this.mirror.getId(canvas);
+        const { width, height } = canvas;
+        if (
+          stopped ||
+          !width ||
+          !height ||
+          !canvas.isConnected ||
+          win.document.visibilityState === 'hidden' ||
+          !blank.has(id)
+        )
+          return;
+        if (performance.now() - (armedAt.get(id) ?? 0) < ANIMATED_MS)
+          animated.add(id);
+        dropAfterDraw(id);
+        const read = new Promise<ImageBitmap>((resolve) =>
+          resolve(createImageBitmap(canvas)),
+        );
+        read.catch(noop);
+        afterDraws.set(id, { read, width, height });
+      },
+    });
+    const animated: Set<number> = new Set();
+    const armedAt: Map<number, number> = new Map();
+    const arm = (id: number) => {
+      const canvas = canvases.get(id);
+      if (!canvas) return;
+      armedAt.set(id, performance.now());
+      glTagger.arm(canvas);
+    };
+    const armBlank = () => blank.forEach(arm);
     const frames: Map<
       Window,
       {
@@ -239,7 +282,8 @@ export class CanvasManager {
         return;
       }
     };
-    const inFlight: Map<number, [number, number, number, boolean]> = new Map();
+    const inFlight: Map<number, [number, number, number, boolean, boolean]> =
+      new Map();
     let requests = 0;
     const timeoutRounds: Set<number> = new Set();
     const tooBig: Set<number> = new Set();
@@ -315,7 +359,12 @@ export class CanvasManager {
       if (stale.delete(id) || !observedIds.has(id)) return;
       if (status === 'error')
         return report(id, reason === 'tainted' ? reason : 'encode-error');
-      if (status === 'blank' && size[3]) return report(id, 'webgl-blank');
+      if (status === 'blank' && size[3]) {
+        blank.add(id);
+        arm(id);
+        return report(id, 'webgl-blank');
+      }
+      if (status === 'frame' && !size[4]) blank.delete(id);
       if (stopped || status !== 'frame') return;
       if (
         !ALLOWED_TYPES.includes(type) ||
@@ -549,6 +598,10 @@ export class CanvasManager {
         if (ids.has(id)) return;
         if (inFlight.has(id)) stale.add(id);
         dropped.delete(id);
+        dropAfterDraw(id);
+        blank.delete(id);
+        armedAt.delete(id);
+        animated.delete(id);
         forget(id);
       });
       observedIds = ids;
@@ -567,14 +620,22 @@ export class CanvasManager {
         const seq = ++requests;
         const glAttrs = unreadableWebGL(canvas);
         const skipBlank = !!glAttrs;
-        inFlight.set(id, [width, height, seq, skipBlank]);
+        const held = afterDraws.get(id);
+        afterDraws.delete(id);
+        const reuse = held?.width === width && held.height === height;
+        inFlight.set(id, [width, height, seq, skipBlank, reuse]);
+        if (reuse && animated.delete(id)) blank.delete(id);
         const opaque = glAttrs?.alpha === false;
-        const read = new Promise<ImageBitmap>((resolve) =>
-          resolve(createImageBitmap(canvas)),
-        );
-        read.catch(() => undefined);
+        if (held && !reuse) held.read.then((b) => b.close(), noop);
+        const read = reuse
+          ? held.read
+          : new Promise<ImageBitmap>((resolve) =>
+              resolve(createImageBitmap(canvas)),
+            );
+        read.catch(noop);
         reads.push({ id, width, height, seq, skipBlank, opaque, read });
       }
+      armBlank();
       const round = lastSnapshotTime;
       for (const { id, width, height, seq, skipBlank, opaque, read } of reads) {
         try {
@@ -685,6 +746,7 @@ export class CanvasManager {
       canvasContextReset();
       glTagger.reset();
       Array.from(frames.keys()).forEach(detachFrame);
+      [...afterDraws.keys()].forEach(dropAfterDraw);
       clearTimeout(startTimeout);
       cancelAnimationFrame(rafId);
       afterDraw?.disconnect();

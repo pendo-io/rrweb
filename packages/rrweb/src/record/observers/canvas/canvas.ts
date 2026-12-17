@@ -69,7 +69,10 @@ export default function initCanvasContextObserver(
   };
 }
 
+type DueCanvas = ICanvas & { __rrwebDue?: boolean };
+
 const GL_TAGGER_MAX_MS = 10_000;
+const GL_PENDING_MAX_MS = 60_000;
 const GL_DRAWS = ['clear', 'drawArrays', 'drawElements'];
 const GL2_DRAWS = [
   ...GL_DRAWS,
@@ -78,28 +81,40 @@ const GL2_DRAWS = [
   'drawRangeElements',
 ];
 
-export function initWebGLContextTagger(win: IWindow): {
+export function initWebGLContextTagger(
+  win: IWindow,
+  draw?: {
+    onDraw: (canvas: HTMLCanvasElement) => void;
+    isUnreadable: (canvas: HTMLCanvasElement) => boolean;
+  },
+): {
   check: listenerHandler;
   reset: listenerHandler;
+  arm: (canvas: HTMLCanvasElement) => void;
 } {
-  let pending = Array.from(win.document.querySelectorAll('canvas')).filter(
-    (canvas) => !('__context' in canvas),
-  );
+  let initial = Array.from(win.document.querySelectorAll('canvas'));
+  let pending = initial.filter((canvas) => !('__context' in canvas));
   const handlers: listenerHandler[] = [];
-  let done = !pending.length;
+  let tagging = !!pending.length;
+  let active = tagging || (!!draw && !!initial.length);
   const targets: Array<[string, { prototype: object } | undefined, string[]]> =
     [
       ['webgl', win.WebGLRenderingContext, GL_DRAWS],
       ['webgl2', win.WebGL2RenderingContext, GL2_DRAWS],
     ];
   for (const [ctxName, ctor, methods] of targets) {
-    if (!ctor || done) continue;
+    if (!ctor || !active) continue;
     const proto = ctor.prototype as Record<string, unknown>;
     for (const method of methods) {
       const restore = patch(proto, method, function (original) {
         return function (this: WebGLRenderingContext, ...args: Array<unknown>) {
-          if (!done && !('__context' in this.canvas)) {
-            (this.canvas as ICanvas).__context = ctxName;
+          const canvas = this.canvas as HTMLCanvasElement;
+          if (tagging && !('__context' in canvas)) {
+            (canvas as ICanvas).__context = ctxName;
+          }
+          if ((canvas as DueCanvas).__rrwebDue) {
+            (canvas as DueCanvas).__rrwebDue = false;
+            queueMicrotask(() => draw?.onDraw(canvas));
           }
           return (original as (...a: unknown[]) => unknown).apply(this, args);
         };
@@ -109,16 +124,42 @@ export function initWebGLContextTagger(win: IWindow): {
     }
   }
   const reset = () => {
-    done = true;
+    active = tagging = false;
+    initial.forEach((c) => delete (c as DueCanvas).__rrwebDue);
+    initial = [];
     clearTimeout(timer);
+    clearTimeout(cap);
     pending = [];
     handlers.splice(0).forEach((h) => h());
   };
-  const timer = done ? undefined : setTimeout(reset, GL_TAGGER_MAX_MS);
-  const check = () => {
-    if (done) return;
+  const keeps = () => !!draw && initial.some((c) => draw.isUnreadable(c));
+  const settle = () => {
     pending = pending.filter((c) => !('__context' in c) && c.isConnected);
-    if (!pending.length) reset();
+    if (draw && pending.length) return;
+    tagging = false;
+    if (!keeps()) reset();
   };
-  return { check, reset };
+  const timer = tagging ? setTimeout(settle, GL_TAGGER_MAX_MS) : undefined;
+  const cap =
+    tagging && draw
+      ? setTimeout(() => {
+          pending = [];
+          settle();
+        }, GL_PENDING_MAX_MS)
+      : undefined;
+  const check = () => {
+    if (!active) return;
+    initial = initial.filter((c) => c.isConnected);
+    if (!tagging) return keeps() || reset();
+    pending = pending.filter((c) => !('__context' in c) && c.isConnected);
+    if (!pending.length) {
+      clearTimeout(timer);
+      settle();
+    }
+  };
+  const arm = (canvas: HTMLCanvasElement) => {
+    if (active && initial.includes(canvas))
+      (canvas as DueCanvas).__rrwebDue = true;
+  };
+  return { check, reset, arm };
 }
