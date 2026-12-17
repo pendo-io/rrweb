@@ -735,4 +735,336 @@ describe('record canvas FPS', () => {
     expect(framesIn(events.slice(black))).toBe(1);
     expect(statuses()).toEqual([]);
   });
+
+  describe('same-origin iframes', () => {
+    const FRAME = '/html/blank.html';
+    const setup = () =>
+      page.evaluate(() => {
+        const win = window as any;
+        win.frame = (src: string, cls = '') =>
+          new Promise<HTMLIFrameElement>((resolve) => {
+            const f = document.createElement('iframe');
+            f.className = cls;
+            f.src = src;
+            f.addEventListener('load', () => resolve(f));
+            document.body.appendChild(f);
+          });
+        win.once = (doc: Document, ctx = 'webgl2', attrs?: object) => {
+          const canvas = doc.body.appendChild(doc.createElement('canvas'));
+          Object.assign(canvas, { width: 120, height: 60 });
+          const gl = canvas.getContext(ctx, attrs) as WebGL2RenderingContext;
+          gl.clearColor(0.2, 0.6, 0.3, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          return canvas;
+        };
+        win.layers = (fn: any) => {
+          let n = 0;
+          for (let f = fn; f?.__rrweb_original__; f = f.__rrweb_original__) n++;
+          return n;
+        };
+      });
+    const framesOf = (id: number) => frameIds().filter((f) => f === id).length;
+
+    it('captures a static WebGL canvas created in an iframe after recording', async () => {
+      await setup();
+      const id = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 200));
+        const canvas = win.once(f.contentDocument);
+        await new Promise((r) => setTimeout(r, 1500));
+        return win.rrweb.record.mirror.getId(canvas);
+      }, FRAME);
+
+      expect(framesOf(id)).toBe(1);
+      expect(statuses()).toEqual([]);
+    });
+
+    it('captures a static WebGL canvas in an iframe added after recording', async () => {
+      await setup();
+      const id = await page.evaluate(async (src) => {
+        const win = window as any;
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 200));
+        const f = await win.frame(src);
+        await new Promise((r) => setTimeout(r, 200));
+        const canvas = win.once(f.contentDocument, 'webgl');
+        await new Promise((r) => setTimeout(r, 1500));
+        return win.rrweb.record.mirror.getId(canvas);
+      }, FRAME);
+
+      expect(framesOf(id)).toBe(1);
+      expect(statuses()).toEqual([]);
+    });
+
+    it('reports an iframe WebGL canvas that reads blank once, with its context', async () => {
+      await setup();
+      await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        win.start({
+          initialSnapshotDelayMs: 100,
+          forcePreserveDrawingBuffer: false,
+        });
+        await new Promise((r) => setTimeout(r, 200));
+        win.once(f.contentDocument);
+        await new Promise((r) => setTimeout(r, 1500));
+      }, FRAME);
+
+      expect(frameIds()).toEqual([]);
+      expect(statuses()).toMatchObject([
+        { status: 'unreadable', reason: 'webgl-blank', context: 'webgl2' },
+      ]);
+    });
+
+    it('learns a pre-existing iframe canvas from its first draw after attach', async () => {
+      await setup();
+      const result = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        const canvas = f.contentDocument.body.appendChild(
+          f.contentDocument.createElement('canvas'),
+        );
+        const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 200));
+        const wrapped =
+          !!f.contentWindow.WebGL2RenderingContext.prototype.clear
+            .__rrweb_original__;
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        await new Promise((r) => setTimeout(r, 300));
+        return [wrapped, (canvas as any).__context];
+      }, FRAME);
+
+      expect(result).toEqual([true, 'webgl2']);
+    });
+
+    it('removes the iframe tagger once every canvas has a known context', async () => {
+      await setup();
+      const wrapped = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        const canvas = f.contentDocument.body.appendChild(
+          f.contentDocument.createElement('canvas'),
+        );
+        const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true });
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 200));
+        const proto = f.contentWindow.WebGL2RenderingContext.prototype;
+        const before = !!proto.clear.__rrweb_original__;
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        await new Promise((r) => setTimeout(r, 800));
+        return [before, !!proto.clear.__rrweb_original__];
+      }, FRAME);
+
+      expect(wrapped).toEqual([true, false]);
+    });
+
+    it('unpatches the iframe window on stopCanvas', async () => {
+      await setup();
+      const result = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        const w = f.contentWindow;
+        const canvas = f.contentDocument.body.appendChild(
+          f.contentDocument.createElement('canvas'),
+        );
+        canvas.getContext('webgl2');
+        const { getContext } = w.HTMLCanvasElement.prototype;
+        const { clear } = w.WebGL2RenderingContext.prototype;
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 100));
+        const during = [
+          w.HTMLCanvasElement.prototype.getContext !== getContext,
+          w.WebGL2RenderingContext.prototype.clear !== clear,
+        ];
+        win.rrweb.record.stopCanvas();
+        return [
+          during,
+          w.HTMLCanvasElement.prototype.getContext === getContext,
+          w.WebGL2RenderingContext.prototype.clear === clear,
+        ];
+      }, FRAME);
+
+      expect(result).toEqual([[true, true], true, true]);
+    });
+
+    it('keeps a wrapper another script added over the tagger after stopCanvas', async () => {
+      await setup();
+      const result = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        const w = f.contentWindow;
+        f.contentDocument.body.appendChild(
+          f.contentDocument.createElement('canvas'),
+        );
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 100));
+        const proto = w.WebGL2RenderingContext.prototype;
+        const ours = proto.clear;
+        const theirs = function (this: unknown, ...a: unknown[]) {
+          return ours.apply(this, a);
+        };
+        proto.clear = theirs;
+        win.rrweb.record.stopCanvas();
+        return proto.clear === theirs;
+      }, FRAME);
+
+      expect(result).toBe(true);
+    });
+
+    it.each(['stopCanvas', 'iframe removal', 'a new full snapshot'])(
+      'keeps a getContext wrapper the page added over ours after %s',
+      async (how) => {
+        await setup();
+        const result = await page.evaluate(
+          async ([src, how]) => {
+            const win = window as any;
+            const f = await win.frame(src);
+            win.start({ initialSnapshotDelayMs: 100 });
+            await new Promise((r) => setTimeout(r, 100));
+            const wins =
+              how === 'stopCanvas' ? [f.contentWindow, win] : [f.contentWindow];
+            const kept = wins.map((w: any) => {
+              const proto = w.HTMLCanvasElement.prototype;
+              const ours = proto.getContext;
+              const theirs = function (this: unknown, ...a: unknown[]) {
+                return ours.apply(this, a);
+              };
+              proto.getContext = theirs;
+              return () => proto.getContext === theirs;
+            });
+            if (how === 'stopCanvas') win.rrweb.record.stopCanvas();
+            else if (how === 'iframe removal') f.remove();
+            else win.rrweb.record.takeFullSnapshot();
+            await new Promise((r) => setTimeout(r, 800));
+            const fresh = (how === 'stopCanvas' ? wins : []).map((w: any) => {
+              const canvas = w.document.createElement('canvas');
+              const gl = canvas.getContext('webgl');
+              return [
+                gl.getContextAttributes().preserveDrawingBuffer,
+                '__context' in canvas,
+              ];
+            });
+            return [kept.map((k) => k()), fresh];
+          },
+          [FRAME, how],
+        );
+
+        expect(result).toEqual(
+          how === 'stopCanvas'
+            ? [[true, true], Array(2).fill([false, false])]
+            : [[true], []],
+        );
+      },
+    );
+
+    it('unpatches an iframe that is removed', async () => {
+      await setup();
+      const result = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        const proto = f.contentWindow.HTMLCanvasElement.prototype;
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 100));
+        const during = !!proto.getContext.__rrweb_original__;
+        f.remove();
+        await new Promise((r) => setTimeout(r, 800));
+        return [during, !!proto.getContext.__rrweb_original__];
+      }, FRAME);
+
+      expect(result).toEqual([true, false]);
+    });
+
+    it('patches a navigated iframe again and captures its canvas', async () => {
+      await setup();
+      const result = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 200));
+        const oldProto = f.contentWindow.HTMLCanvasElement.prototype;
+        await new Promise((r) => {
+          f.addEventListener('load', r, { once: true });
+          f.src = `${src}?next`;
+        });
+        await new Promise((r) => setTimeout(r, 200));
+        const patched =
+          !!f.contentWindow.HTMLCanvasElement.prototype.getContext
+            .__rrweb_original__;
+        const canvas = win.once(f.contentDocument);
+        await new Promise((r) => setTimeout(r, 1500));
+        return [
+          patched,
+          !!oldProto.getContext.__rrweb_original__,
+          win.rrweb.record.mirror.getId(canvas),
+        ];
+      }, FRAME);
+
+      expect(result.slice(0, 2)).toEqual([true, false]);
+      expect(framesOf(result[2] as number)).toBe(1);
+    });
+
+    it('patches an iframe window once however often it is serialized', async () => {
+      await setup();
+      const layers = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        win.start({ initialSnapshotDelayMs: 100 });
+        await new Promise((r) => setTimeout(r, 100));
+        win.rrweb.record.takeFullSnapshot();
+        await new Promise((r) => setTimeout(r, 100));
+        win.rrweb.record.takeFullSnapshot();
+        await new Promise((r) => setTimeout(r, 100));
+        const proto = f.contentWindow.HTMLCanvasElement.prototype;
+        return win.layers(proto.getContext);
+      }, FRAME);
+
+      expect(layers).toBe(1);
+    });
+
+    it('leaves cross-origin and blocked iframes alone and still records the page', async () => {
+      await setup();
+      const result = await page.evaluate(
+        async (src, cross) => {
+          const win = window as any;
+          const blocked = await win.frame(src, 'rr-block');
+          const other = await win.frame(cross);
+          const proto = blocked.contentWindow.HTMLCanvasElement.prototype;
+          win.start({ initialSnapshotDelayMs: 100 });
+          await new Promise((r) => setTimeout(r, 200));
+          const canvas = win.once(document);
+          await new Promise((r) => setTimeout(r, 1500));
+          return [
+            !!proto.getContext.__rrweb_original__,
+            other.contentDocument === null,
+            win.rrweb.record.mirror.getId(canvas),
+          ];
+        },
+        FRAME,
+        `${getServerURL(server).replace('localhost', '127.0.0.1')}${FRAME}`,
+      );
+
+      expect(result.slice(0, 2)).toEqual([false, true]);
+      expect(framesOf(result[2] as number)).toBe(1);
+    });
+
+    it('does not patch iframes when canvas commands are recorded', async () => {
+      await setup();
+      const patched = await page.evaluate(async (src) => {
+        const win = window as any;
+        const f = await win.frame(src);
+        win.rrweb.record({
+          emit: win.emit,
+          recordCanvas: true,
+          sampling: { canvas: 'all' },
+        });
+        const proto = f.contentWindow.HTMLCanvasElement.prototype;
+        return !!proto.getContext.__rrweb_original__;
+      }, FRAME);
+
+      expect(patched).toBe(false);
+    });
+  });
 });

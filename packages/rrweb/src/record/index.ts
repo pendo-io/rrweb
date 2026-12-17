@@ -600,6 +600,7 @@ function record<T = eventWithTime>(
 
     iframeManager.addLoadListener((iframeEl) => {
       if (!iframeEl.contentDocument) return;
+      canvasManager.attachFrame(iframeEl);
       try {
         iframeHandlersMap.set(iframeEl, observe(iframeEl.contentDocument));
       } catch (error) {
