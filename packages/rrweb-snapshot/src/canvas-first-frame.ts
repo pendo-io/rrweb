@@ -4,6 +4,7 @@ import dom from '@rrweb/utils';
 import { is2DCanvasBlank, isShadowRoot } from './snapshot-utils';
 
 const FIRST_FRAME_BUDGET_MS = 30;
+const MAX_STEPPED_PIXELS = 16_000_000;
 const OPAQUE_BLACK = new Uint32Array(new Uint8Array([0, 0, 0, 255]).buffer)[0];
 let firstFrameWindowStart = 0;
 let firstFrameSpentMs = 0;
@@ -115,7 +116,9 @@ export function canvasFirstFrame(
       height,
     ];
     const sizes: [number, number, number, number, number, number][] = [];
-    while (sw > w * 2 || sh > h * 2) {
+    // Above the cap the scratch canvases cost main-thread time the 30 ms budget cannot stop mid-canvas, so no thin-line protection here.
+    const stepped = width * height <= MAX_STEPPED_PIXELS;
+    while (stepped && (sw > w * 2 || sh > h * 2)) {
       const [nw, nh] = [
         sw > w * 2 ? Math.floor(sw / 2) : sw,
         sh > h * 2 ? Math.floor(sh / 2) : sh,
@@ -132,7 +135,7 @@ export function canvasFirstFrame(
       [sw, sh] = [nw + ew, nh + eh];
     }
     const [dw, dh] = [sw > w ? w * 2 : w, sh > h ? h * 2 : h];
-    if (dw !== sw || dh !== sh) sizes.push([dw, dh, sw, sh, 0, 0]);
+    if (stepped && (dw !== sw || dh !== sh)) sizes.push([dw, dh, sw, sh, 0, 0]);
     for (const [stepW, stepH, srcW, srcH, ew, eh] of sizes) {
       const step = scratchContext(canvas.ownerDocument, stepW + ew, stepH + eh);
       if (!step) return {};

@@ -164,6 +164,70 @@ describe('record canvas downscale', () => {
     }
   }
 
+  const scratchDraws = (width: number, height: number) =>
+    page.evaluate(
+      (width, height) => {
+        const canvas = document.createElement('canvas');
+        Object.assign(canvas, { width, height });
+        const ctx = canvas.getContext('2d')!;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = '#333';
+        for (let x = 11; x < width - 11; x += 37) ctx.fillRect(x, 0, 1, height);
+        document.body.appendChild(canvas);
+        const draws: string[] = [];
+        const { drawImage } = CanvasRenderingContext2D.prototype;
+        CanvasRenderingContext2D.prototype.drawImage = function (
+          this: CanvasRenderingContext2D,
+          ...args: any[]
+        ) {
+          if ((this.canvas as any).__rrwebScratch)
+            draws.push(
+              `${(args[0] as HTMLCanvasElement).width}x${
+                (args[0] as HTMLCanvasElement).height
+              }>${this.canvas.width}x${this.canvas.height}`,
+            );
+          return (drawImage as any).apply(this, args);
+        };
+        (window as any).rrweb.record({
+          emit: (window as any).emit,
+          recordCanvas: true,
+          dataURLOptions: {
+            type: 'image/png',
+            quality: 0.4,
+            maxDimension: 480,
+          },
+        });
+        CanvasRenderingContext2D.prototype.drawImage = drawImage;
+        return draws;
+      },
+      width,
+      height,
+    );
+
+  for (const [width, height, size] of [
+    [4001, 4000, '480x480'],
+    [8000, 5000, '480x300'],
+    [20000, 1000, '480x24'],
+  ] as [number, number, string][]) {
+    it(`takes the first picture of a ${width}x${height} canvas in one draw`, async () => {
+      const draws = await scratchDraws(width, height);
+      expect(draws).toEqual([`${width}x${height}>${size}`]);
+      const snapshot = events.find((e) => e.type === EventType.FullSnapshot)!;
+      const [src] = firstFrame(snapshot.data.node as serializedNodeWithId);
+      expect(src).toMatch(/^data:image\/png/);
+      const { size: got } = await lineContrast({ src }, width);
+      expect(got).toBe(size);
+    });
+  }
+
+  it('keeps the step-by-step first picture of a canvas at the 16 MP cap', async () => {
+    const draws = await scratchDraws(4000, 4000);
+    expect(draws.length).toBeGreaterThan(2);
+    expect(draws[0]).toBe('4000x4000>2000x2000');
+    expect(draws.at(-1)).toMatch(/>480x480$/);
+  });
+
   it('keeps a canvas at the picture size pixel for pixel', async () => {
     await record(480, 300, 'image/png');
     const { first, frame } = pictures();
