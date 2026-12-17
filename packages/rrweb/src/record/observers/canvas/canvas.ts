@@ -14,6 +14,7 @@ export default function initCanvasContextObserver(
   setPreserveDrawingBufferToTrue: boolean,
 ): listenerHandler {
   const handlers: listenerHandler[] = [];
+  let stopped = false;
   try {
     const restoreHandler = patch(
       win.HTMLCanvasElement.prototype,
@@ -30,7 +31,7 @@ export default function initCanvasContextObserver(
           contextType: string,
           ...args: Array<unknown>
         ) {
-          if (!isBlocked(this, blockClass, blockSelector, true)) {
+          if (!stopped && !isBlocked(this, blockClass, blockSelector, true)) {
             const ctxName = getNormalizedContextName(contextType);
             if (!('__context' in this)) (this as ICanvas).__context = ctxName;
 
@@ -54,7 +55,12 @@ export default function initCanvasContextObserver(
         };
       },
     );
-    handlers.push(restoreHandler);
+    const proto = win.HTMLCanvasElement.prototype;
+    const wrapped = proto['getContext'];
+    handlers.push(() => {
+      stopped = true;
+      if (proto.getContext === wrapped) restoreHandler();
+    });
   } catch {
     console.error('failed to patch HTMLCanvasElement.prototype.getContext');
   }

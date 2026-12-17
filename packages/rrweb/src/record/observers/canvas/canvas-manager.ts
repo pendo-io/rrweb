@@ -51,6 +51,7 @@ export class CanvasManager {
   private resetObservers?: listenerHandler;
   private onFullSnapshotCb?: () => void;
   private onFrameDroppedCb?: (id: number) => void;
+  private attachFrameCb?: (iframe: HTMLIFrameElement) => void;
   private frozen = false;
   private locked = false;
   public stopped = false;
@@ -68,6 +69,10 @@ export class CanvasManager {
 
   public onFullSnapshot() {
     this.onFullSnapshotCb?.();
+  }
+
+  public attachFrame(iframe: HTMLIFrameElement) {
+    this.attachFrameCb?.(iframe);
   }
 
   public frameDropped(id: number) {
@@ -185,6 +190,55 @@ export class CanvasManager {
       forcePreserveDrawingBuffer,
     );
     const glTagger = initWebGLContextTagger(win);
+    const frames: Map<
+      Window,
+      {
+        iframe: HTMLIFrameElement;
+        doc: Document;
+        tagger: { check: () => void };
+        reset: () => void;
+      }
+    > = new Map();
+    const detachFrame = (frameWin: Window) => {
+      const frame = frames.get(frameWin);
+      frames.delete(frameWin);
+      try {
+        frame?.reset();
+      } catch {
+        return;
+      }
+    };
+    const pruneFrames = () =>
+      frames.forEach(({ iframe, doc }, frameWin) => {
+        if (iframe.contentDocument !== doc) detachFrame(frameWin);
+      });
+    this.attachFrameCb = (iframe) => {
+      try {
+        const frameWin = iframe.contentWindow as IWindow | null;
+        const doc = iframe.contentDocument;
+        if (stopped || !frameWin || !doc) return;
+        if (frames.get(frameWin)?.doc === doc) return;
+        detachFrame(frameWin);
+        const contextReset = initCanvasContextObserver(
+          frameWin,
+          blockClass,
+          blockSelector,
+          forcePreserveDrawingBuffer,
+        );
+        const tagger = initWebGLContextTagger(frameWin);
+        frames.set(frameWin, {
+          iframe,
+          doc,
+          tagger,
+          reset: () => {
+            contextReset();
+            tagger.reset();
+          },
+        });
+      } catch {
+        return;
+      }
+    };
     const inFlight: Map<number, [number, number, number, boolean]> = new Map();
     let requests = 0;
     const timeoutRounds: Set<number> = new Set();
@@ -608,6 +662,8 @@ export class CanvasManager {
         return;
       lastSnapshotTime = timestamp;
       glTagger.check();
+      pruneFrames();
+      frames.forEach((frame) => frame.tagger.check());
       busy = true;
       const root = win.document.documentElement;
       if (!afterDraw || !root) return read();
@@ -625,8 +681,10 @@ export class CanvasManager {
       stopped = true;
       this.onFullSnapshotCb = undefined;
       this.onFrameDroppedCb = undefined;
+      this.attachFrameCb = undefined;
       canvasContextReset();
       glTagger.reset();
+      Array.from(frames.keys()).forEach(detachFrame);
       clearTimeout(startTimeout);
       cancelAnimationFrame(rafId);
       afterDraw?.disconnect();
