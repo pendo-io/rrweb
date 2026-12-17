@@ -127,6 +127,31 @@ describe('record canvas FPS', () => {
       expect(frameIds().filter((f) => f === id).length).toBeGreaterThan(2);
   });
 
+  it('captures a pre-existing WebGL canvas that only redraws outside animation frames, and keeps a static one unreadable', async () => {
+    const ids = await page.evaluate(async () => {
+      const [redrawn, still] = [0, 1].map(() => {
+        const gl = document.body
+          .appendChild(document.createElement('canvas'))
+          .getContext('webgl')!;
+        gl.clearColor(0.2, 0.5, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        return gl;
+      });
+      (window as any).start({ initialSnapshotDelayMs: 0 });
+      await new Promise((r) => setTimeout(r, 600));
+      for (let n = 1; n <= 6; n++) {
+        redrawn.clearColor(n / 6, 0.5, 0, 1);
+        redrawn.clear(redrawn.COLOR_BUFFER_BIT);
+        await new Promise((r) => setTimeout(r, 330));
+      }
+      const { mirror } = (window as any).rrweb.record;
+      return [redrawn, still].map((gl) => mirror.getId(gl.canvas));
+    });
+
+    expect(frameIds().filter((f) => f === ids[0]).length).toBeGreaterThan(2);
+    expect(frameIds().filter((f) => f === ids[1])).toEqual([]);
+  });
+
   it('learns a static WebGL context from before recording from its first picture, and never gives a context to a canvas without one', async () => {
     const result = await page.evaluate(() => {
       const win = window as any;
@@ -279,7 +304,7 @@ describe('record canvas FPS', () => {
     expect(skipBlank).toEqual({ 'alpha-false': true, 'alpha-true': false });
   });
 
-  it('takes the draw wrappers off once pre-existing contexts are tagged; later contexts still tagged', async () => {
+  it('keeps the draw wrappers while a pre-existing unreadable context is on the page, then takes them off; later contexts still tagged', async () => {
     const result = await page.evaluate(async () => {
       const native = () =>
         [WebGLRenderingContext, WebGL2RenderingContext].every((c) =>
@@ -299,10 +324,14 @@ describe('record canvas FPS', () => {
         .getContext('webgl')!;
       gl.clear(gl.COLOR_BUFFER_BIT);
       await new Promise((r) => setTimeout(r, 600));
-      return [wrappedAtStart, native()];
+      const keptWhileOnPage = !native();
+      gl2.canvas.remove();
+      gl.canvas.remove();
+      await new Promise((r) => setTimeout(r, 600));
+      return [wrappedAtStart, keptWhileOnPage, native()];
     });
 
-    expect(result).toEqual([true, true]);
+    expect(result).toEqual([true, true, true]);
     expect(statuses().map((s) => [s.reason, s.context])).toEqual([
       ['webgl-blank', 'webgl2'],
       ['webgl-blank', 'webgl'],

@@ -950,7 +950,7 @@ describe('CanvasManager worker timeout', () => {
     expect(worker.terminate).not.toHaveBeenCalled();
     vi.advanceTimersByTime(5000);
     expect([worker.terminate.mock.calls.length, vi.getTimerCount()]).toEqual([
-      1, 0,
+      1, 1,
     ]);
     await tick(3000);
     expect([encodes(), encoder.encode.mock.calls.length]).toEqual([3, 1]);
@@ -1843,22 +1843,54 @@ describe('WebGL context tagger', () => {
     expect(wrapped()).toBe(0);
   });
 
-  it('tags a canvas that first draws later, and gives up after 10 s', async () => {
+  it('keeps tagging a canvas from record() that has not drawn yet after 10 s, and removes the wrappers once it is tagged', async () => {
     const [a, b] = [pageCanvas(), pageCanvas()];
     start();
     await tick(1000, 9000);
     draw(a, 'webgl2', 'drawElements');
     expect((a as never)['__context']).toBe('webgl2');
-    vi.advanceTimersByTime(9900);
+    vi.advanceTimersByTime(10000);
+    await tick(20000);
     expect(wrapped()).toBe(9);
-    vi.advanceTimersByTime(100);
     draw(b);
-    expect([wrapped(), '__context' in b]).toEqual([0, false]);
+    expect((b as never)['__context']).toBe('webgl');
+    await tick(21000);
+    expect(wrapped()).toBe(0);
   });
 
-  it('gives up after 10 s even when no sample runs', () => {
+  it('drops a canvas from record() that has not drawn after 60 s and removes the wrappers', async () => {
+    const canvas = pageCanvas();
+    start();
+    await tick(1000);
+    vi.advanceTimersByTime(59999);
+    expect(wrapped()).toBe(9);
+    vi.advanceTimersByTime(1);
+    expect(wrapped()).toBe(0);
+    draw(canvas);
+    expect('__context' in canvas).toBe(false);
+  });
+
+  it('keeps the draw wrappers after 60 s while a tagged canvas from record() is unreadable', () => {
+    const [blank, idle] = [addCanvas(), pageCanvas()];
+    webgl(blank, false);
+    start();
+    vi.advanceTimersByTime(60000);
+    expect([wrapped(), '__context' in idle]).toEqual([9, false]);
+    draw(idle);
+    expect('__context' in idle).toBe(false);
+  });
+
+  it('keeps the wrappers after 10 s when no sample runs and a canvas from record() has not drawn', () => {
     pageCanvas();
     start({ initialSnapshotDelayMs: 15000 });
+    vi.advanceTimersByTime(10000);
+    expect(wrapped()).toBe(9);
+  });
+
+  it('gives up after 10 s once every canvas from record() is tagged', () => {
+    const canvas = pageCanvas();
+    start({ initialSnapshotDelayMs: 15000 });
+    draw(canvas);
     vi.advanceTimersByTime(10000);
     expect(wrapped()).toBe(0);
   });
@@ -1877,6 +1909,269 @@ describe('WebGL context tagger', () => {
     expect(gl.webgl.prototype.drawArrays).toBe(lib);
     expect([lib.mock.calls.length, '__context' in canvas]).toEqual([1, false]);
     natives.get(gl.webgl.prototype)!.drawArrays = lib;
+    expect(wrapped()).toBe(0);
+  });
+});
+
+describe('CanvasManager read after the app draws', () => {
+  const GL = ['clear', 'drawArrays', 'drawElements'];
+  let proto: Record<string, unknown>;
+  let native: Record<string, unknown>;
+  const wrapped = () => GL.filter((m) => proto[m] !== native[m]).length;
+  const reads = () => vi.mocked(createImageBitmap).mock.calls.length;
+  const flush = async () => {
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+  };
+  const draw = async (canvas: HTMLCanvasElement, wait = 100) => {
+    vi.setSystemTime(Date.now() + wait);
+    (proto.clear as (this: unknown) => void).call({ canvas });
+    await flush();
+  };
+  const unreadable = (preserve = false) => {
+    const canvas = addCanvas();
+    webgl(canvas, preserve);
+    return canvas;
+  };
+  const sample = async (time: number, status = 'blank') => {
+    await tick(time);
+    reply({ status });
+    await flush();
+  };
+
+  beforeEach(() => {
+    proto = {};
+    GL.forEach((m) => (proto[m] = vi.fn()));
+    native = { ...proto };
+    vi.stubGlobal('WebGLRenderingContext', { prototype: proto });
+    vi.stubGlobal('WebGL2RenderingContext', undefined);
+    vi.setSystemTime(0);
+    vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+  });
+  afterEach(() => vi.mocked(performance.now).mockRestore());
+
+  it('reads a canvas whose last read was blank in a microtask after its draw, and sends that picture at the next sample', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    expect(reads()).toBe(1);
+    const picture = { close: vi.fn() };
+    vi.mocked(createImageBitmap).mockResolvedValueOnce(picture as never);
+    await draw(canvas);
+    expect([reads(), encodes()]).toEqual([2, 1]);
+    expect(vi.mocked(createImageBitmap).mock.calls[1]).toEqual([canvas]);
+    await tick(1500);
+    expect([reads(), encodes()]).toEqual([2, 2]);
+    expect(worker.postMessage.mock.calls.at(-1)![0].bitmap).toBe(picture);
+  });
+
+  it('reads a canvas that draws right after the sample live from the next sample on', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas, 20);
+    await tick(1500);
+    expect([reads(), encodes()]).toEqual([2, 2]);
+    reply({ width: 100, height: 50, ...FRAME });
+    await flush();
+    await draw(canvas);
+    expect(reads()).toBe(2);
+    await tick(2000);
+    expect([reads(), encodes()]).toEqual([3, 3]);
+  });
+
+  it('keeps taking pictures of a canvas that draws a while after the sample', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas, 60);
+    await tick(1500);
+    reply({ width: 100, height: 50, ...FRAME });
+    await flush();
+    await draw(canvas);
+    expect(reads()).toBe(3);
+  });
+
+  it('reads at the sample as before when the blank canvas does not draw', async () => {
+    unreadable();
+    start();
+    await sample(1000);
+    await tick(1500);
+    expect([reads(), encodes()]).toEqual([2, 2]);
+  });
+
+  it('takes one picture per sample, and the next one after the sample', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas);
+    await draw(canvas);
+    expect(reads()).toBe(2);
+    await sample(1500);
+    await draw(canvas);
+    await draw(canvas);
+    expect(reads()).toBe(3);
+  });
+
+  it('takes no picture of a canvas whose last read had content', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000, 'unchanged');
+    await draw(canvas);
+    expect(reads()).toBe(1);
+  });
+
+  it('stops taking pictures once a read at the sample has content again', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await tick(1500);
+    reply({ width: 100, height: 50, ...FRAME });
+    await flush();
+    await draw(canvas);
+    expect(reads()).toBe(2);
+  });
+
+  it('keeps taking pictures when the sent picture came from a draw', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas);
+    await tick(1500);
+    reply({ width: 100, height: 50, ...FRAME });
+    await flush();
+    await draw(canvas);
+    expect(reads()).toBe(3);
+  });
+
+  it('closes the picture it still holds on reset', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas);
+    expect(bitmap.close).not.toHaveBeenCalled();
+    manager.reset();
+    await flush();
+    expect(bitmap.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores draws of unsampled and detached canvases', async () => {
+    const detached = unreadable();
+    const late = addCanvas(100, 50, -1);
+    webgl(late, false);
+    start();
+    await sample(1000);
+    await draw(late);
+    detached.remove();
+    await draw(detached);
+    expect(reads()).toBe(1);
+  });
+
+  it('ignores draws in a hidden tab', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get');
+    visibility.mockReturnValue('hidden');
+    await draw(canvas);
+    visibility.mockRestore();
+    expect(reads()).toBe(1);
+  });
+
+  it('ignores a draw whose microtask runs after stop', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas, 100);
+    await tick(1500);
+    reply({ status: 'blank' });
+    await flush();
+    vi.setSystemTime(1600);
+    (proto.clear as (this: unknown) => void).call({ canvas });
+    manager.reset();
+    await flush();
+    expect(reads()).toBe(2);
+  });
+
+  it('reads again at the sample when the canvas changed size after the draw', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    await draw(canvas);
+    canvas.width = 200;
+    await tick(1500);
+    expect([reads(), encodes()]).toEqual([3, 2]);
+    expect(bitmap.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes no picture of a draw after stop', async () => {
+    const canvas = unreadable();
+    start();
+    await sample(1000);
+    manager.reset();
+    await draw(canvas);
+    expect(reads()).toBe(1);
+  });
+
+  it('keeps the draw wrappers while an unreadable canvas from record() is on the page, and removes them with it', async () => {
+    const canvas = unreadable();
+    start();
+    expect(wrapped()).toBe(3);
+    await sample(1000);
+    await tick(2000, 3000);
+    expect(wrapped()).toBe(3);
+    canvas.remove();
+    await tick(4000);
+    expect(wrapped()).toBe(0);
+  });
+
+  it('arms only the canvas whose own read was blank: another canvas takes one draw read per sample', async () => {
+    unreadable();
+    const hover = unreadable();
+    start();
+    await tick(1000);
+    reply({ status: 'blank' });
+    worker.onmessage({ data: { id: 2, status: 'blank' } });
+    await flush();
+    await tick(1500);
+    expect(reads()).toBe(4);
+    await draw(hover);
+    expect(reads()).toBe(5);
+    reply({ status: 'blank' });
+    await flush();
+    await draw(hover);
+    expect(reads()).toBe(5);
+  });
+
+  it('does not restart the animated window of a canvas when another canvas replies', async () => {
+    unreadable();
+    const hover = unreadable();
+    start();
+    await tick(1000);
+    reply({ status: 'blank' });
+    worker.onmessage({ data: { id: 2, status: 'blank' } });
+    await flush();
+    await tick(1500);
+    vi.setSystemTime(1600);
+    reply({ status: 'blank' });
+    await flush();
+    await draw(hover, 20);
+    worker.onmessage({ data: { id: 2, status: 'blank' } });
+    await flush();
+    await tick(2000);
+    const before = reads();
+    await draw(hover);
+    expect(reads()).toBe(before + 1);
+  });
+
+  it('removes the draw wrappers once every canvas from record() is readable', async () => {
+    unreadable(true);
+    start();
+    await tick(1000);
+    expect(wrapped()).toBe(0);
+  });
+
+  it('adds no draw wrappers without a canvas at record()', async () => {
+    start();
     expect(wrapped()).toBe(0);
   });
 });
