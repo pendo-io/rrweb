@@ -175,14 +175,13 @@ export class Replayer {
   // In the fast-forward mode, only the last selection data needs to be applied.
   private lastSelectionData: selectionData | null = null;
 
-  // In the fast-forward mode using VirtualDom optimization, all stylesheetRule, and styleDeclaration events on constructed StyleSheets will be delayed to get applied until the flush stage.
-  private constructedStyleMutations: (
-    | styleSheetRuleData
-    | styleDeclarationData
+  // In the fast-forward mode using VirtualDom optimization, adoptedStyleSheet events and the stylesheetRule and
+  // styleDeclaration events on constructed StyleSheets are delayed until the flush stage. They stay in recorded order:
+  // an adoption creates the sheets that later rule changes in the same fast-forward edit.
+  private constructedStyleOps: (
+    | { adopt: false; data: styleSheetRuleData | styleDeclarationData }
+    | { adopt: true; data: adoptedStyleSheetData }
   )[] = [];
-
-  // Similar to the reason for constructedStyleMutations.
-  private adoptedStyleSheets: adoptedStyleSheetData[] = [];
 
   constructor(
     events: Array<eventWithTime | string>,
@@ -299,15 +298,12 @@ export class Replayer {
           }
         }
 
-        this.constructedStyleMutations.forEach((data) => {
-          this.applyStyleSheetMutation(data);
-        });
-        this.constructedStyleMutations = [];
-
-        this.adoptedStyleSheets.forEach((data) => {
-          this.applyAdoptedStyleSheet(data);
-        });
-        this.adoptedStyleSheets = [];
+        const styleOps = this.constructedStyleOps;
+        this.constructedStyleOps = [];
+        for (const op of styleOps) {
+          if (op.adopt) this.applyAdoptedStyleSheet(op.data);
+          else this.applyStyleSheetMutation(op.data);
+        }
       }
 
       if (this.mousePos) {
@@ -1336,7 +1332,8 @@ export class Replayer {
       case IncrementalSource.StyleSheetRule:
       case IncrementalSource.StyleDeclaration: {
         if (this.usingVirtualDom) {
-          if (d.styleId) this.constructedStyleMutations.push(d);
+          if (d.styleId)
+            this.constructedStyleOps.push({ adopt: false, data: d });
           else if (d.id)
             (
               this.virtualDom.mirror.getNode(d.id) as RRStyleElement | null
@@ -1399,7 +1396,8 @@ export class Replayer {
         break;
       }
       case IncrementalSource.AdoptedStyleSheet: {
-        if (this.usingVirtualDom) this.adoptedStyleSheets.push(d);
+        if (this.usingVirtualDom)
+          this.constructedStyleOps.push({ adopt: true, data: d });
         else this.applyAdoptedStyleSheet(d);
         break;
       }
