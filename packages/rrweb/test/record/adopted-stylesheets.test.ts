@@ -504,6 +504,124 @@ describe('adoptedStyleSheets record and replay', () => {
     });
   });
 
+  describe('a sheet shared after its first host is removed', () => {
+    // Host A adopts a sheet and is removed; the sheet is changed and host B adopts it. A seek rebuilds the page
+    // without A, so the changes must still reach the sheet B ends up with.
+    const hostB = `const b = document.createElement('div'); b.id = 'b'; document.body.appendChild(b);
+      const srB = b.attachShadow({ mode: 'open' }); srB.innerHTML = '<span class="item">b</span>';`;
+    const probeB = `(doc) => doc.getElementById('b').shadowRoot.querySelector('.item')`;
+
+    it('keeps rules filled in before the first host is removed', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host, mark }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          mark('removed');
+          await sleep(10);
+          ${hostB}
+          await sleep(20);
+          srB.adoptedStyleSheets = [s];
+          return ${probeB};
+        }`,
+        ['removed', 'end'],
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.removed).toBe('missing');
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('keeps rules changed after the first host is removed', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          s.replaceSync('.item { color: ${OTHER}; }');
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          s.insertRule('.item { color: ${STYLED}; }', 1);
+          await sleep(10);
+          s.deleteRule(0);
+          await sleep(10);
+          ${hostB}
+          await sleep(20);
+          srB.adoptedStyleSheets.push(s);
+          return ${probeB};
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('keeps rules for hosts inside a same-origin iframe document', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep }) => {
+          const iframe = document.createElement('iframe');
+          iframe.srcdoc = '<div id="a"></div>';
+          const loaded = new Promise((r) => iframe.addEventListener('load', r, { once: true }));
+          document.body.appendChild(iframe);
+          await loaded;
+          const d = iframe.contentDocument;
+          const a = d.getElementById('a');
+          const srA = a.attachShadow({ mode: 'open' }); srA.innerHTML = '<span class="item">a</span>';
+          await sleep(20);
+          const s = new iframe.contentWindow.CSSStyleSheet();
+          srA.adoptedStyleSheets = [s];
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          await sleep(10);
+          a.remove();
+          await sleep(10);
+          const b = d.createElement('div'); b.id = 'b'; d.body.appendChild(b);
+          const srB = b.attachShadow({ mode: 'open' }); srB.innerHTML = '<span class="item">b</span>';
+          await sleep(20);
+          srB.adoptedStyleSheets = [s];
+          return (doc) => doc.querySelector('iframe').contentDocument.getElementById('b').shadowRoot.querySelector('.item');
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('replays a removed host whose sheet is never adopted again', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          return (doc) => doc.querySelector('.light');
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.played).toBe(r.live);
+      expect(r.seeks.end).toBe(r.live);
+    });
+  });
+
   describe('the patched list behaves like the native one', () => {
     it('keeps identity, array checks and native type errors', async () => {
       const checks = await page.evaluate(async () => {

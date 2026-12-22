@@ -155,8 +155,10 @@ export class Replayer {
   // Used to track StyleSheetObjects adopted on multiple document hosts.
   private styleMirror: StyleSheetMirror = new StyleSheetMirror();
 
-  // Used to store adopted styles that get skipped over when using virtual dom and skipping in the timeline.
-  private adoptedStyleMap: Map<number, styleParam> = new Map();
+  // Adopted styles whose host was gone when they were applied (e.g. removed earlier while skipping in the timeline).
+  // Each is kept as a sheet outside any document, so later rule changes still reach it, until a host adopts it; the
+  // recorded rules are kept instead where a sheet cannot be constructed.
+  private adoptedStyleMap: Map<number, CSSStyleSheet | styleParam> = new Map();
 
   // Used to track video & audio elements, and keep them in sync with general playback.
   private mediaManager: MediaManager;
@@ -2002,8 +2004,13 @@ export class Replayer {
     data: styleDeclarationData | styleSheetRuleData,
   ) {
     let styleSheet: CSSStyleSheet | null = null;
-    if (data.styleId) styleSheet = this.styleMirror.getStyle(data.styleId);
-    else if (data.id)
+    if (data.styleId) {
+      styleSheet = this.styleMirror.getStyle(data.styleId);
+      if (!styleSheet) {
+        const stored = this.adoptedStyleMap.get(data.styleId);
+        if (stored && !isStyleParam(stored)) styleSheet = stored;
+      }
+    } else if (data.id)
       styleSheet =
         (this.mirror.getNode(data.id) as HTMLStyleElement)?.sheet || null;
     if (!styleSheet) return;
@@ -2117,6 +2124,23 @@ export class Replayer {
     }
   }
 
+  /** A constructed sheet holding `style`'s rules, outside any document, or null if none can be made. */
+  private detachedSheet(style: styleParam): CSSStyleSheet | null {
+    const win = this.iframe.contentWindow as IWindow | null;
+    if (!win) return null;
+    try {
+      const sheet = new win.CSSStyleSheet();
+      this.applyStyleSheetRule(
+        { source: IncrementalSource.StyleSheetRule, adds: style.rules },
+        sheet,
+      );
+      return sheet;
+    } catch (e) {
+      // Constructable stylesheets are not supported.
+      return null;
+    }
+  }
+
   private applyAdoptedStyleSheet(data: adoptedStyleSheetData) {
     const targetHost = this.mirror.getNode(data.id);
     if (!targetHost) {
@@ -2124,7 +2148,7 @@ export class Replayer {
       data.styles?.forEach((style) => {
         const key = style.styleId;
         if (this.styleMirror.getStyle(key) === null)
-          this.adoptedStyleMap.set(key, style);
+          this.adoptedStyleMap.set(key, this.detachedSheet(style) ?? style);
       });
 
       return;
@@ -2137,7 +2161,8 @@ export class Replayer {
         if (styles.find((style) => style.styleId === styleId)) return;
 
         // backup styles from removed nodes where original styles were not applied
-        const style: styleParam | undefined = this.adoptedStyleMap.get(styleId);
+        const stored = this.adoptedStyleMap.get(styleId);
+        const style = stored && toStyleParam(styleId, stored);
         if (style) styles.push(style);
         this.adoptedStyleMap.delete(styleId);
       });
@@ -2370,6 +2395,32 @@ export class Replayer {
       return;
     }
     this.config.logger.log(REPLAY_CONSOLE_PREFIX, ...args);
+  }
+}
+
+function isStyleParam(
+  stored: CSSStyleSheet | styleParam,
+): stored is styleParam {
+  // `rules` exists on both (CSSStyleSheet.rules is a legacy alias), so check `styleId`.
+  return 'styleId' in stored;
+}
+
+/** The rules a stored adopted style holds now, as a styleParam a host can adopt. */
+function toStyleParam(
+  styleId: number,
+  stored: CSSStyleSheet | styleParam,
+): styleParam | null {
+  if (isStyleParam(stored)) return stored;
+  try {
+    return {
+      styleId,
+      rules: Array.from(stored.cssRules, (rule, index) => ({
+        rule: rule.cssText,
+        index,
+      })),
+    };
+  } catch (e) {
+    return null;
   }
 }
 
