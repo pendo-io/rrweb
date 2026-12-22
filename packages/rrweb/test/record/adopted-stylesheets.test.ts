@@ -95,8 +95,13 @@ async function runScenario(
 
       // In order from the start, at normal speed.
       const inOrder = newReplayer();
+      // Wait for the replayer to apply the last event rather than a fixed time, which is flaky on a busy machine.
+      const finished = new Promise<void>((resolve) =>
+        inOrder.on('finish', () => resolve()),
+      );
       inOrder.play(0);
-      await sleep(end - start + 100);
+      await Promise.race([finished, sleep(end - start + 10_000)]);
+      await sleep(20);
       const played = colour(inOrder.iframe.contentDocument);
       inOrder.pause();
 
@@ -353,6 +358,50 @@ describe('adoptedStyleSheets record and replay', () => {
       expect(r.live).toBe(UNSTYLED);
       expect(r.played).toBe(UNSTYLED);
       expect(r.seeks.end).toBe(UNSTYLED);
+    });
+  });
+
+  describe('assigning the same list again', () => {
+    // The replay rebuilds a re-inserted host without its adopted sheets, so the app's next assignment must be
+    // recorded even though the list did not change.
+    it('records the same list assigned again after the host is re-attached', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow} ${sheetOf('s', STYLED)}
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          document.body.appendChild(host);
+          await sleep(10);
+          sr.adoptedStyleSheets = [s];
+        }`,
+      );
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('records the same list assigned again after the host is moved', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow} ${sheetOf('s', STYLED)}
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          const box = document.createElement('section');
+          document.body.appendChild(box);
+          box.appendChild(host);
+          await sleep(10);
+          sr.adoptedStyleSheets = [s];
+        }`,
+      );
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
     });
   });
 

@@ -929,10 +929,12 @@ export function initAdoptedStyleSheetObserver(
   let stopped = false;
   let emitQueued = false;
 
-  const emit = () => {
+  // An assignment is always emitted, as before: a re-inserted host is rebuilt by the replay without its sheets, and
+  // the app's next assignment (often of the same list) is what restores them. Only in-place writes are de-duplicated.
+  const emit = (force = false) => {
     if (stopped) return;
     const sheets = nativeSheets();
-    if (sameSheets(sheets, lastEmitted)) return;
+    if (!force && sameSheets(sheets, lastEmitted)) return;
     lastEmitted = [...sheets];
     try {
       stylesheetManager.adoptStyleSheets(sheets, id);
@@ -987,7 +989,7 @@ export function initAdoptedStyleSheetObserver(
     },
     set(sheets: CSSStyleSheet[]) {
       const result = originalPropertyDescriptor.set?.call(this, sheets);
-      emit();
+      emit(true);
       return result;
     },
   });
