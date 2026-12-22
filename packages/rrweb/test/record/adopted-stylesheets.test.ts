@@ -31,7 +31,7 @@ interface ScenarioResult {
  * Runs `scenario` in the page while recording, then replays.
  * The scenario gets `{ sleep, mark, host, item }` and may return a probe source: a function `(doc) => Element`
  * that finds the element to check in a document (default: `.item` inside `#host`'s shadow root).
- * `seekTo` lists mark names (or 'end') to seek to in the replay.
+ * `seekTo` lists mark names (or 'end') to seek to in the replay; 'end>name' seeks one replayer to the end, then back.
  */
 async function runScenario(
   page: puppeteer.Page,
@@ -107,10 +107,12 @@ async function runScenario(
 
       const seeks: Record<string, string> = {};
       for (const name of seekNames) {
+        // 'a>b' seeks one replayer to a, then back to b.
         const r = newReplayer();
-        const offset = (name === 'end' ? end - start : marks[name]) + 1;
-        r.pause(offset);
-        await sleep(20);
+        for (const step of name.split('>')) {
+          r.pause((step === 'end' ? end - start : marks[step]) + 1);
+          await sleep(20);
+        }
         seeks[name] = colour(r.iframe.contentDocument);
       }
       const adoptedEvents = events.filter(
@@ -501,6 +503,177 @@ describe('adoptedStyleSheets record and replay', () => {
       expect(r.live).toBe(STYLED);
       expect(r.played).toBe(STYLED);
       expect(r.seeks.end).toBe(STYLED);
+    });
+  });
+
+  describe('a sheet shared after its first host is removed', () => {
+    // Host A adopts a sheet and is removed; the sheet is changed and host B adopts it. A seek rebuilds the page
+    // without A, so the changes must still reach the sheet B ends up with.
+    const hostB = `const b = document.createElement('div'); b.id = 'b'; document.body.appendChild(b);
+      const srB = b.attachShadow({ mode: 'open' }); srB.innerHTML = '<span class="item">b</span>';`;
+    const probeB = `(doc) => doc.getElementById('b').shadowRoot.querySelector('.item')`;
+
+    it('keeps rules filled in before the first host is removed', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host, mark }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          mark('removed');
+          await sleep(10);
+          ${hostB}
+          await sleep(20);
+          srB.adoptedStyleSheets = [s];
+          return ${probeB};
+        }`,
+        ['removed', 'end'],
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.removed).toBe('missing');
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('keeps rules changed after the first host is removed', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          s.replaceSync('.item { color: ${OTHER}; }');
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          s.insertRule('.item { color: ${STYLED}; }', 1);
+          await sleep(10);
+          s.deleteRule(0);
+          await sleep(10);
+          ${hostB}
+          await sleep(20);
+          srB.adoptedStyleSheets.push(s);
+          return ${probeB};
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('keeps rules filled with async replace() before the first host is removed', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          await s.replace('.item { color: ${STYLED}; }');
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          ${hostB}
+          await sleep(20);
+          srB.adoptedStyleSheets = [s];
+          return ${probeB};
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('keeps the sheet shared after seeking to the end and back', async () => {
+      // Seeking to the end merges the stored rules into B's adoption; that must not be written into the recorded
+      // event, or the next seek gives B a sheet of its own and A misses later edits.
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host, mark }) => {
+          ${shadow}
+          ${hostB}
+          const s = new CSSStyleSheet();
+          s.replaceSync('.item { color: ${OTHER}; }');
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          srB.adoptedStyleSheets = [s];
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          await sleep(10);
+          mark('edited');
+          await sleep(10);
+          host.remove();
+        }`,
+        ['edited', 'end>edited'],
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.seeks.edited).toBe(STYLED);
+      expect(r.seeks['end>edited']).toBe(STYLED);
+    });
+
+    it('keeps rules for hosts inside a same-origin iframe document', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep }) => {
+          const iframe = document.createElement('iframe');
+          iframe.srcdoc = '<div id="a"></div>';
+          const loaded = new Promise((r) => iframe.addEventListener('load', r, { once: true }));
+          document.body.appendChild(iframe);
+          await loaded;
+          const d = iframe.contentDocument;
+          const a = d.getElementById('a');
+          const srA = a.attachShadow({ mode: 'open' }); srA.innerHTML = '<span class="item">a</span>';
+          await sleep(20);
+          const s = new iframe.contentWindow.CSSStyleSheet();
+          srA.adoptedStyleSheets = [s];
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          await sleep(10);
+          a.remove();
+          await sleep(10);
+          const b = d.createElement('div'); b.id = 'b'; d.body.appendChild(b);
+          const srB = b.attachShadow({ mode: 'open' }); srB.innerHTML = '<span class="item">b</span>';
+          await sleep(20);
+          srB.adoptedStyleSheets = [s];
+          return (doc) => doc.querySelector('iframe').contentDocument.getElementById('b').shadowRoot.querySelector('.item');
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.live).toBe(STYLED);
+      expect(r.played).toBe(STYLED);
+      expect(r.seeks.end).toBe(STYLED);
+    });
+
+    it('replays a removed host whose sheet is never adopted again', async () => {
+      const r = await runScenario(
+        page,
+        `async ({ sleep, host }) => {
+          ${shadow}
+          const s = new CSSStyleSheet();
+          await sleep(20);
+          sr.adoptedStyleSheets = [s];
+          await sleep(10);
+          host.remove();
+          await sleep(10);
+          s.replaceSync('.item { color: ${STYLED}; }');
+          return (doc) => doc.querySelector('.light');
+        }`,
+      );
+      expect(r.pageError).toBeNull();
+      expect(r.played).toBe(r.live);
+      expect(r.seeks.end).toBe(r.live);
     });
   });
 
