@@ -6,7 +6,6 @@ import type {
   adoptedStyleSheetParam,
   attributeMutation,
   mutationCallBack,
-  styleSheetAddRule,
 } from '@rrweb/types';
 import { StyleSheetMirror } from '../utils';
 
@@ -56,7 +55,7 @@ export class StylesheetManager {
     sheets: CSSStyleSheet[] | readonly CSSStyleSheet[],
     hostId: number,
   ) {
-    if (sheets.length === 0) return;
+    // An empty list is emitted too: it is how removing every adopted sheet reaches the replay.
     const adoptedStyleSheetData: adoptedStyleSheetParam = {
       id: hostId,
       styleIds: [] as number[],
@@ -66,13 +65,6 @@ export class StylesheetManager {
       let styleId;
       if (!this.styleMirror.has(sheet)) {
         styleId = this.styleMirror.add(sheet);
-        const rules = [] as styleSheetAddRule[];
-        for (let i = 0; i < sheet.rules.length; ++i) {
-          rules.push({
-            rule: stringifyRule(sheet.rules[i], sheet.href),
-            index: i,
-          });
-        }
         styles.push({
           styleId,
           rules: Array.from(sheet.rules || CSSRule, (r, index) => ({

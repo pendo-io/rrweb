@@ -919,36 +919,96 @@ export function initAdoptedStyleSheetObserver(
       //
     };
 
+  const id = hostId;
+  const nativeSheets = (): readonly CSSStyleSheet[] =>
+    (originalPropertyDescriptor.get?.call(host) as
+      | readonly CSSStyleSheet[]
+      | undefined) ?? [];
+  // Whoever starts this observer has just recorded the current list, so only later changes are emitted.
+  let lastEmitted: readonly CSSStyleSheet[] = [...nativeSheets()];
+  let stopped = false;
+  let emitQueued = false;
+
+  // An assignment is always emitted, as before: a re-inserted host is rebuilt by the replay without its sheets, and
+  // the app's next assignment (often of the same list) is what restores them. Only in-place writes are de-duplicated.
+  const emit = (force = false) => {
+    if (stopped) return;
+    const sheets = nativeSheets();
+    if (!force && sameSheets(sheets, lastEmitted)) return;
+    lastEmitted = [...sheets];
+    try {
+      stylesheetManager.adoptStyleSheets(sheets, id);
+    } catch (e) {
+      // for safety
+    }
+  };
+
+  // The list is an ObservableArray: push, splice, index writes, length = 0 and the like change it in place without
+  // calling the setter. Reads hand out a Proxy of the live list that reports those writes; all the writes of one
+  // task become a single event with the final list.
+  const scheduleEmit = () => {
+    if (emitQueued || stopped) return;
+    emitQueued = true;
+    void Promise.resolve().then(() => {
+      emitQueued = false;
+      emit();
+    });
+  };
+  const listHandler: ProxyHandler<CSSStyleSheet[]> = {
+    set(target, key, value) {
+      const done = Reflect.set(target, key, value);
+      scheduleEmit();
+      return done;
+    },
+    deleteProperty(target, key) {
+      const done = Reflect.deleteProperty(target, key);
+      scheduleEmit();
+      return done;
+    },
+    defineProperty(target, key, descriptor) {
+      const done = Reflect.defineProperty(target, key, descriptor);
+      scheduleEmit();
+      return done;
+    },
+  };
+  // One Proxy per underlying list, so reading the property twice gives the same object.
+  let proxied: { list: CSSStyleSheet[]; proxy: CSSStyleSheet[] } | null = null;
+
   // Patch adoptedStyleSheets by overriding the original one.
   Object.defineProperty(host, 'adoptedStyleSheets', {
     configurable: originalPropertyDescriptor.configurable,
     enumerable: originalPropertyDescriptor.enumerable,
     get(): CSSStyleSheet[] {
-      return originalPropertyDescriptor.get?.call(this) as CSSStyleSheet[];
+      const list = originalPropertyDescriptor.get?.call(
+        this,
+      ) as CSSStyleSheet[];
+      if (stopped || !list || typeof list !== 'object') return list;
+      if (proxied?.list !== list)
+        proxied = { list, proxy: new Proxy(list, listHandler) };
+      return proxied.proxy;
     },
     set(sheets: CSSStyleSheet[]) {
       const result = originalPropertyDescriptor.set?.call(this, sheets);
-      if (hostId !== null && hostId !== -1) {
-        try {
-          stylesheetManager.adoptStyleSheets(sheets, hostId);
-        } catch (e) {
-          // for safety
-        }
-      }
+      emit(true);
       return result;
     },
   });
 
   return callbackWrapper(() => {
-    Object.defineProperty(host, 'adoptedStyleSheets', {
-      configurable: originalPropertyDescriptor.configurable,
-      enumerable: originalPropertyDescriptor.enumerable,
-      // eslint-disable-next-line @typescript-eslint/unbound-method
-      get: originalPropertyDescriptor.get,
-      // eslint-disable-next-line @typescript-eslint/unbound-method
-      set: originalPropertyDescriptor.set,
-    });
+    stopped = true;
+    proxied = null;
+    // Drop the own property so reads and writes go straight to the native prototype accessor again.
+    delete (host as { adoptedStyleSheets?: unknown }).adoptedStyleSheets;
   });
+}
+
+function sameSheets(
+  a: readonly CSSStyleSheet[],
+  b: readonly CSSStyleSheet[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 
 function initStyleDeclarationObserver(
