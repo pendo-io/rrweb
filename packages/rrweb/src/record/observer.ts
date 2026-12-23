@@ -54,6 +54,8 @@ import type {
 } from '@rrweb/types';
 import MutationBuffer from './mutation';
 import { callbackWrapper } from './error-handler';
+import { guardMethod, type GuardedHook } from './hook-guard';
+import { createStyleProbe } from './style-probe';
 import dom, { mutationObserverCtor, getUntaintedProxy } from '@rrweb/utils';
 
 export const mutationBuffers: MutationBuffer[] = [];
@@ -104,6 +106,7 @@ export function initMutationObserver(
     childList: true,
     subtree: true,
   });
+  mutationBuffer.setObserver(observer);
   return [observer, iframeCleanup];
 }
 
@@ -615,7 +618,7 @@ function getIdAndStyleId(
 }
 
 function initStyleSheetObserver(
-  { styleSheetRuleCb, mirror, stylesheetManager }: observerParam,
+  { styleSheetRuleCb, mirror, stylesheetManager, doc }: observerParam,
   { win }: { win: IWindow },
 ): listenerHandler {
   if (!win.CSSStyleSheet || !win.CSSStyleSheet.prototype) {
@@ -625,34 +628,66 @@ function initStyleSheetObserver(
     };
   }
 
-  // eslint-disable-next-line @typescript-eslint/unbound-method
-  const insertRule = win.CSSStyleSheet.prototype.insertRule;
-  win.CSSStyleSheet.prototype.insertRule = new Proxy(insertRule, {
-    apply: callbackWrapper(
-      (
-        target: typeof insertRule,
-        thisArg: CSSStyleSheet,
-        argumentsList: [string, number | undefined],
-      ) => {
-        const [rule, index] = argumentsList;
+  const probe = createStyleProbe(win);
+  const hooks: GuardedHook[] = [];
+  const isStale = () => !doc.defaultView;
 
-        const { id, styleId } = getIdAndStyleId(
-          thisArg,
-          mirror,
-          stylesheetManager.styleMirror,
-        );
+  const sheetProbe = probe
+    ? {
+        target: probe.sheet,
+        call: () => {
+          probe.sheet.insertRule('b{}', probe.sheet.cssRules.length);
+          probe.sheet.deleteRule(probe.sheet.cssRules.length - 1);
+        },
+      }
+    : undefined;
 
-        if ((id && id !== -1) || (styleId && styleId !== -1)) {
-          styleSheetRuleCb({
-            id,
-            styleId,
-            adds: [{ rule, index }],
-          });
+  const groupingProbe = (rule: CSSGroupingRule | null | undefined) =>
+    rule
+      ? {
+          target: rule,
+          call: () => {
+            rule.insertRule('b{}', 0);
+            rule.deleteRule(0);
+          },
         }
-        return target.apply(thisArg, argumentsList);
-      },
+      : undefined;
+
+  type InsertRule = typeof win.CSSStyleSheet.prototype.insertRule;
+  type DeleteRule = typeof win.CSSStyleSheet.prototype.deleteRule;
+
+  hooks.push(
+    guardMethod<InsertRule>(
+      win.CSSStyleSheet.prototype,
+      'insertRule',
+      callbackWrapper(
+        (
+          target: InsertRule,
+          thisArg: CSSStyleSheet,
+          argumentsList: [string, number | undefined],
+        ) => {
+          const [rule, index] = argumentsList;
+
+          const { id, styleId } = getIdAndStyleId(
+            thisArg,
+            mirror,
+            stylesheetManager.styleMirror,
+          );
+
+          if ((id && id !== -1) || (styleId && styleId !== -1)) {
+            styleSheetRuleCb({
+              id,
+              styleId,
+              adds: [{ rule, index }],
+            });
+          }
+          return target.apply(thisArg, argumentsList);
+        },
+      ),
+      sheetProbe,
+      isStale,
     ),
-  });
+  );
 
   // Support for deprecated addRule method
   win.CSSStyleSheet.prototype.addRule = function (
@@ -665,34 +700,38 @@ function initStyleSheetObserver(
     return win.CSSStyleSheet.prototype.insertRule.apply(this, [rule, index]);
   };
 
-  // eslint-disable-next-line @typescript-eslint/unbound-method
-  const deleteRule = win.CSSStyleSheet.prototype.deleteRule;
-  win.CSSStyleSheet.prototype.deleteRule = new Proxy(deleteRule, {
-    apply: callbackWrapper(
-      (
-        target: typeof deleteRule,
-        thisArg: CSSStyleSheet,
-        argumentsList: [number],
-      ) => {
-        const [index] = argumentsList;
+  hooks.push(
+    guardMethod<DeleteRule>(
+      win.CSSStyleSheet.prototype,
+      'deleteRule',
+      callbackWrapper(
+        (
+          target: DeleteRule,
+          thisArg: CSSStyleSheet,
+          argumentsList: [number],
+        ) => {
+          const [index] = argumentsList;
 
-        const { id, styleId } = getIdAndStyleId(
-          thisArg,
-          mirror,
-          stylesheetManager.styleMirror,
-        );
+          const { id, styleId } = getIdAndStyleId(
+            thisArg,
+            mirror,
+            stylesheetManager.styleMirror,
+          );
 
-        if ((id && id !== -1) || (styleId && styleId !== -1)) {
-          styleSheetRuleCb({
-            id,
-            styleId,
-            removes: [{ index }],
-          });
-        }
-        return target.apply(thisArg, argumentsList);
-      },
+          if ((id && id !== -1) || (styleId && styleId !== -1)) {
+            styleSheetRuleCb({
+              id,
+              styleId,
+              removes: [{ index }],
+            });
+          }
+          return target.apply(thisArg, argumentsList);
+        },
+      ),
+      sheetProbe,
+      isStale,
     ),
-  });
+  );
 
   // Support for deprecated removeRule method
   win.CSSStyleSheet.prototype.removeRule = function (
@@ -702,69 +741,90 @@ function initStyleSheetObserver(
     return win.CSSStyleSheet.prototype.deleteRule.apply(this, [index]);
   };
 
-  let replace: (text: string) => Promise<CSSStyleSheet>;
+  if (typeof win.CSSStyleSheet.prototype.replace === 'function') {
+    type Replace = (text: string) => Promise<CSSStyleSheet>;
+    hooks.push(
+      guardMethod<Replace>(
+        win.CSSStyleSheet.prototype,
+        'replace',
+        callbackWrapper(
+          (
+            target: Replace,
+            thisArg: CSSStyleSheet,
+            argumentsList: [string],
+          ) => {
+            const [text] = argumentsList;
 
-  if (win.CSSStyleSheet.prototype.replace) {
-    // eslint-disable-next-line @typescript-eslint/unbound-method
-    replace = win.CSSStyleSheet.prototype.replace;
-    win.CSSStyleSheet.prototype.replace = new Proxy(replace, {
-      apply: callbackWrapper(
-        (
-          target: typeof replace,
-          thisArg: CSSStyleSheet,
-          argumentsList: [string],
-        ) => {
-          const [text] = argumentsList;
+            const { id, styleId } = getIdAndStyleId(
+              thisArg,
+              mirror,
+              stylesheetManager.styleMirror,
+            );
 
-          const { id, styleId } = getIdAndStyleId(
-            thisArg,
-            mirror,
-            stylesheetManager.styleMirror,
-          );
-
-          if ((id && id !== -1) || (styleId && styleId !== -1)) {
-            styleSheetRuleCb({
-              id,
-              styleId,
-              replace: text,
-            });
-          }
-          return target.apply(thisArg, argumentsList);
-        },
+            if ((id && id !== -1) || (styleId && styleId !== -1)) {
+              styleSheetRuleCb({
+                id,
+                styleId,
+                replace: text,
+              });
+            }
+            return target.apply(thisArg, argumentsList);
+          },
+        ),
+        probe
+          ? {
+              target: probe.replaceSheet,
+              call: () => {
+                probe.replaceSheet.replace('').catch(() => undefined);
+              },
+            }
+          : undefined,
+        isStale,
       ),
-    });
+    );
   }
 
-  let replaceSync: (text: string) => void;
-  if (win.CSSStyleSheet.prototype.replaceSync) {
-    // eslint-disable-next-line @typescript-eslint/unbound-method
-    replaceSync = win.CSSStyleSheet.prototype.replaceSync;
-    win.CSSStyleSheet.prototype.replaceSync = new Proxy(replaceSync, {
-      apply: callbackWrapper(
-        (
-          target: typeof replaceSync,
-          thisArg: CSSStyleSheet,
-          argumentsList: [string],
-        ) => {
-          const [text] = argumentsList;
+  if (typeof win.CSSStyleSheet.prototype.replaceSync === 'function') {
+    type ReplaceSync = (text: string) => void;
+    hooks.push(
+      guardMethod<ReplaceSync>(
+        win.CSSStyleSheet.prototype,
+        'replaceSync',
+        callbackWrapper(
+          (
+            target: ReplaceSync,
+            thisArg: CSSStyleSheet,
+            argumentsList: [string],
+          ) => {
+            const [text] = argumentsList;
 
-          const { id, styleId } = getIdAndStyleId(
-            thisArg,
-            mirror,
-            stylesheetManager.styleMirror,
-          );
+            const { id, styleId } = getIdAndStyleId(
+              thisArg,
+              mirror,
+              stylesheetManager.styleMirror,
+            );
 
-          if ((id && id !== -1) || (styleId && styleId !== -1)) {
-            styleSheetRuleCb({
-              id,
-              styleId,
-              replaceSync: text,
-            });
-          }
-          return target.apply(thisArg, argumentsList);
-        },
+            if ((id && id !== -1) || (styleId && styleId !== -1)) {
+              styleSheetRuleCb({
+                id,
+                styleId,
+                replaceSync: text,
+              });
+            }
+            return target.apply(thisArg, argumentsList);
+          },
+        ),
+        probe
+          ? {
+              target: probe.replaceSheet,
+              call: () => {
+                probe.replaceSheet.replaceSync('');
+              },
+            }
+          : undefined,
+        isStale,
       ),
-    });
+    );
   }
 
   const supportedNestedCSSRuleTypes: {
@@ -788,27 +848,23 @@ function initStyleSheetObserver(
     }
   }
 
-  const unmodifiedFunctions: {
-    [key: string]: {
-      insertRule: (rule: string, index?: number) => number;
-      deleteRule: (index: number) => void;
-    };
-  } = {};
-
   Object.entries(supportedNestedCSSRuleTypes).forEach(([typeKey, type]) => {
-    unmodifiedFunctions[typeKey] = {
-      // eslint-disable-next-line @typescript-eslint/unbound-method
-      insertRule: type.prototype.insertRule,
-      // eslint-disable-next-line @typescript-eslint/unbound-method
-      deleteRule: type.prototype.deleteRule,
-    };
+    const ruleProbe =
+      typeKey === 'CSSConditionRule'
+        ? undefined
+        : groupingProbe(
+            typeKey === 'CSSSupportsRule'
+              ? probe?.supportsRule
+              : probe?.mediaRule,
+          );
 
-    type.prototype.insertRule = new Proxy(
-      unmodifiedFunctions[typeKey].insertRule,
-      {
-        apply: callbackWrapper(
+    hooks.push(
+      guardMethod<InsertRule>(
+        type.prototype,
+        'insertRule',
+        callbackWrapper(
           (
-            target: typeof insertRule,
+            target: InsertRule,
             thisArg: CSSRule,
             argumentsList: [string, number | undefined],
           ) => {
@@ -838,18 +894,17 @@ function initStyleSheetObserver(
             return target.apply(thisArg, argumentsList);
           },
         ),
-      },
+        ruleProbe,
+        isStale,
+      ),
     );
 
-    type.prototype.deleteRule = new Proxy(
-      unmodifiedFunctions[typeKey].deleteRule,
-      {
-        apply: callbackWrapper(
-          (
-            target: typeof deleteRule,
-            thisArg: CSSRule,
-            argumentsList: [number],
-          ) => {
+    hooks.push(
+      guardMethod<DeleteRule>(
+        type.prototype,
+        'deleteRule',
+        callbackWrapper(
+          (target: DeleteRule, thisArg: CSSRule, argumentsList: [number]) => {
             const [index] = argumentsList;
 
             const { id, styleId } = getIdAndStyleId(
@@ -870,19 +925,14 @@ function initStyleSheetObserver(
             return target.apply(thisArg, argumentsList);
           },
         ),
-      },
+        ruleProbe,
+        isStale,
+      ),
     );
   });
 
   return callbackWrapper(() => {
-    win.CSSStyleSheet.prototype.insertRule = insertRule;
-    win.CSSStyleSheet.prototype.deleteRule = deleteRule;
-    replace && (win.CSSStyleSheet.prototype.replace = replace);
-    replaceSync && (win.CSSStyleSheet.prototype.replaceSync = replaceSync);
-    Object.entries(supportedNestedCSSRuleTypes).forEach(([typeKey, type]) => {
-      type.prototype.insertRule = unmodifiedFunctions[typeKey].insertRule;
-      type.prototype.deleteRule = unmodifiedFunctions[typeKey].deleteRule;
-    });
+    hooks.forEach((hook) => hook.dispose());
   });
 }
 
@@ -1017,86 +1067,106 @@ function initStyleDeclarationObserver(
     mirror,
     ignoreCSSAttributes,
     stylesheetManager,
+    doc,
   }: observerParam,
   { win }: { win: IWindow },
 ): listenerHandler {
-  // eslint-disable-next-line @typescript-eslint/unbound-method
-  const setProperty = win.CSSStyleDeclaration.prototype.setProperty;
-  win.CSSStyleDeclaration.prototype.setProperty = new Proxy(setProperty, {
-    apply: callbackWrapper(
-      (
-        target: typeof setProperty,
-        thisArg: CSSStyleDeclaration,
-        argumentsList: [string, string, string],
-      ) => {
-        const [property, value, priority] = argumentsList;
+  const isStale = () => !doc.defaultView;
+  const declaration = createStyleProbe(win)?.declaration;
+  const declarationProbe = declaration
+    ? {
+        target: declaration,
+        call: () => {
+          declaration.setProperty('color', 'red');
+          declaration.removeProperty('color');
+        },
+      }
+    : undefined;
 
-        // ignore this mutation if we do not care about this css attribute
-        if (ignoreCSSAttributes.has(property)) {
-          return setProperty.apply(thisArg, [property, value, priority]);
-        }
-        const { id, styleId } = getIdAndStyleId(
-          thisArg.parentRule?.parentStyleSheet,
-          mirror,
-          stylesheetManager.styleMirror,
-        );
-        if ((id && id !== -1) || (styleId && styleId !== -1)) {
-          styleDeclarationCb({
-            id,
-            styleId,
-            set: {
-              property,
-              value,
-              priority,
-            },
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            index: getNestedCSSRulePositions(thisArg.parentRule!),
-          });
-        }
-        return target.apply(thisArg, argumentsList);
-      },
+  type SetProperty = typeof win.CSSStyleDeclaration.prototype.setProperty;
+  type RemoveProperty = typeof win.CSSStyleDeclaration.prototype.removeProperty;
+
+  const hooks: GuardedHook[] = [
+    guardMethod<SetProperty>(
+      win.CSSStyleDeclaration.prototype,
+      'setProperty',
+      callbackWrapper(
+        (
+          target: SetProperty,
+          thisArg: CSSStyleDeclaration,
+          argumentsList: [string, string, string],
+        ) => {
+          const [property, value, priority] = argumentsList;
+
+          // ignore this mutation if we do not care about this css attribute
+          if (ignoreCSSAttributes.has(property)) {
+            return target.apply(thisArg, [property, value, priority]);
+          }
+          const { id, styleId } = getIdAndStyleId(
+            thisArg.parentRule?.parentStyleSheet,
+            mirror,
+            stylesheetManager.styleMirror,
+          );
+          if ((id && id !== -1) || (styleId && styleId !== -1)) {
+            styleDeclarationCb({
+              id,
+              styleId,
+              set: {
+                property,
+                value,
+                priority,
+              },
+              // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+              index: getNestedCSSRulePositions(thisArg.parentRule!),
+            });
+          }
+          return target.apply(thisArg, argumentsList);
+        },
+      ),
+      declarationProbe,
+      isStale,
     ),
-  });
+    guardMethod<RemoveProperty>(
+      win.CSSStyleDeclaration.prototype,
+      'removeProperty',
+      callbackWrapper(
+        (
+          target: RemoveProperty,
+          thisArg: CSSStyleDeclaration,
+          argumentsList: [string],
+        ) => {
+          const [property] = argumentsList;
 
-  // eslint-disable-next-line @typescript-eslint/unbound-method
-  const removeProperty = win.CSSStyleDeclaration.prototype.removeProperty;
-  win.CSSStyleDeclaration.prototype.removeProperty = new Proxy(removeProperty, {
-    apply: callbackWrapper(
-      (
-        target: typeof removeProperty,
-        thisArg: CSSStyleDeclaration,
-        argumentsList: [string],
-      ) => {
-        const [property] = argumentsList;
-
-        // ignore this mutation if we do not care about this css attribute
-        if (ignoreCSSAttributes.has(property)) {
-          return removeProperty.apply(thisArg, [property]);
-        }
-        const { id, styleId } = getIdAndStyleId(
-          thisArg.parentRule?.parentStyleSheet,
-          mirror,
-          stylesheetManager.styleMirror,
-        );
-        if ((id && id !== -1) || (styleId && styleId !== -1)) {
-          styleDeclarationCb({
-            id,
-            styleId,
-            remove: {
-              property,
-            },
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            index: getNestedCSSRulePositions(thisArg.parentRule!),
-          });
-        }
-        return target.apply(thisArg, argumentsList);
-      },
+          // ignore this mutation if we do not care about this css attribute
+          if (ignoreCSSAttributes.has(property)) {
+            return target.apply(thisArg, [property]);
+          }
+          const { id, styleId } = getIdAndStyleId(
+            thisArg.parentRule?.parentStyleSheet,
+            mirror,
+            stylesheetManager.styleMirror,
+          );
+          if ((id && id !== -1) || (styleId && styleId !== -1)) {
+            styleDeclarationCb({
+              id,
+              styleId,
+              remove: {
+                property,
+              },
+              // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+              index: getNestedCSSRulePositions(thisArg.parentRule!),
+            });
+          }
+          return target.apply(thisArg, argumentsList);
+        },
+      ),
+      declarationProbe,
+      isStale,
     ),
-  });
+  ];
 
   return callbackWrapper(() => {
-    win.CSSStyleDeclaration.prototype.setProperty = setProperty;
-    win.CSSStyleDeclaration.prototype.removeProperty = removeProperty;
+    hooks.forEach((hook) => hook.dispose());
   });
 }
 
