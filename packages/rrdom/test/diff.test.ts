@@ -1889,6 +1889,48 @@ describe('diff algorithm for rrdom', () => {
       hostCreateElement.mockRestore();
       hostCreateTextNode.mockRestore();
     });
+
+    it('creates mismatched children found during the recursive diff in the same document', () => {
+      const iframe = document.createElement('iframe');
+      document.body.appendChild(iframe);
+      const targetDoc = iframe.contentDocument!;
+      const oldBody = targetDoc.body;
+      mirror.add(oldBody, { ...elementSn, tagName: 'body', id: 1 });
+      const oldDiv = targetDoc.createElement('div');
+      mirror.add(oldDiv, { ...elementSn, tagName: 'div', id: 2 });
+      const oldP = targetDoc.createElement('p');
+      mirror.add(oldP, { ...elementSn, tagName: 'p', id: 3 });
+      oldBody.append(oldDiv, oldP);
+
+      // Two RRNodes sharing id 2 with a different tag than the real node: the
+      // first pass replaces the div, drops its mirror entry with it, and the
+      // recursive pass then has to create the duplicate from scratch.
+      const rrDocument = new RRDocument();
+      const rrBody = rrDocument.createElement('body');
+      rrDocument.mirror.add(rrBody, { ...elementSn, tagName: 'body', id: 1 });
+      const rrSpan = rrDocument.createElement('span');
+      rrDocument.mirror.add(rrSpan, { ...elementSn, tagName: 'span', id: 2 });
+      const rrSpanDuplicate = rrDocument.createElement('span');
+      rrDocument.mirror.add(rrSpanDuplicate, {
+        ...elementSn,
+        tagName: 'span',
+        id: 2,
+      });
+      const rrP = rrDocument.createElement('p');
+      rrDocument.mirror.add(rrP, { ...elementSn, tagName: 'p', id: 3 });
+      rrBody.appendChild(rrSpan);
+      rrBody.appendChild(rrSpanDuplicate);
+      rrBody.appendChild(rrP);
+
+      const hostCreateElement = vi.spyOn(document, 'createElement');
+      diff(oldBody, rrBody, replayer, rrDocument.mirror);
+
+      expect(hostCreateElement).not.toBeCalled();
+      hostCreateElement.mockRestore();
+      const children = Array.from(oldBody.childNodes) as HTMLElement[];
+      expect(children.map((c) => c.tagName)).toEqual(['SPAN', 'SPAN', 'P']);
+      children.forEach((c) => expect(c.ownerDocument).toBe(targetDoc));
+    });
   });
 
   describe('test sameNodeType function', () => {

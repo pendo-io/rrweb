@@ -535,7 +535,12 @@ function diffChildren(
     const isMismatch = !sameNodeType(oldChild, newChild);
 
     if (isMismatch) {
-      const newNode = createOrGetNode(newChild, replayer.mirror, rrnodeMirror);
+      const newNode = createOrGetNode(
+        newChild,
+        replayer.mirror,
+        rrnodeMirror,
+        nodeDocument(oldTree),
+      );
 
       try {
         handleInsertBefore(oldTree, newNode, oldChild);
