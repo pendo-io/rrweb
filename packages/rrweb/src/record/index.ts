@@ -48,6 +48,7 @@ import {
   registerErrorHandler,
   unregisterErrorHandler,
 } from './error-handler';
+import { checkGuardedHooks, repairGuardedHooks } from './hook-guard';
 import dom from '@rrweb/utils';
 
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
@@ -368,9 +369,16 @@ function record<T = eventWithTime>(
     mirror,
   });
 
+  let flushingPendingMutations = false;
   takeFullSnapshot = (isCheckout = false) => {
-    if (!recordDOM) {
+    if (!recordDOM || flushingPendingMutations) {
       return;
+    }
+    flushingPendingMutations = true;
+    try {
+      mutationBuffers.forEach((buf) => buf.flushPending());
+    } finally {
+      flushingPendingMutations = false;
     }
     wrappedEmit(
       {
@@ -704,6 +712,10 @@ record.takeFullSnapshot = (isCheckout?: boolean) => {
   }
   takeFullSnapshot(isCheckout);
 };
+
+record.checkStyleHooks = (): boolean => checkGuardedHooks();
+
+record.repairStyleHooks = (): boolean => repairGuardedHooks();
 
 record.stopCanvas = () => {
   canvasManager?.stop();

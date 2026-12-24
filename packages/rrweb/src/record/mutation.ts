@@ -97,6 +97,7 @@ export default class MutationBuffer {
   private shadowDomManager: observerParam['shadowDomManager'];
   private canvasManager: observerParam['canvasManager'];
   private processedNodeManager: observerParam['processedNodeManager'];
+  private observer?: MutationObserver;
   private unattachedDoc: HTMLDocument;
 
   public init(options: MutationBufferParam) {
@@ -129,6 +130,15 @@ export default class MutationBuffer {
       // just a type trick, the runtime result is correct
       this[key] = options[key] as never;
     });
+  }
+
+  public setObserver(observer: MutationObserver) {
+    this.observer = observer;
+  }
+
+  public flushPending() {
+    const records = this.observer?.takeRecords();
+    if (records && records.length) this.processMutations(records);
   }
 
   public freeze() {
