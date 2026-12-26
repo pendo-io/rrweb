@@ -896,6 +896,9 @@ function serializeElementNode(
   if (['input', 'textarea', 'select'].includes(tagName)) {
     const value = (n as HTMLInputElement | HTMLTextAreaElement).value;
     const checked = (n as HTMLInputElement).checked;
+    if (!value && attributes.value) {
+      attributes.value = ''; // cleared, so don't record its original value
+    }
     if (
       attributes.type !== 'radio' &&
       attributes.type !== 'checkbox' &&
@@ -1405,8 +1408,7 @@ export function serializeNodeWithId(
 
     if (
       serializedNode.type === NodeType.Element &&
-      serializedNode.tagName === 'textarea' &&
-      (serializedNode as elementNode).attributes.value !== undefined
+      serializedNode.tagName === 'textarea'
     ) {
       // value parameter in DOM reflects the correct value, so ignore childNode
     } else {

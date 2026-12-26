@@ -191,6 +191,20 @@ export function closestElementOfNode(node: Node | null): HTMLElement | null {
 }
 
 /**
+ * Whether the user opted this field out of input recording with `ignoreClass` or `ignoreSelector`.
+ */
+export function isInputIgnored(
+  element: Element,
+  ignoreClass: string,
+  ignoreSelector: string | null,
+): boolean {
+  return Boolean(
+    element.classList.contains(ignoreClass) ||
+      (ignoreSelector && element.matches(ignoreSelector)),
+  );
+}
+
+/**
  * Checks if the given element set to be blocked by rrweb
  * @param node - node to check
  * @param blockClass - class name to check

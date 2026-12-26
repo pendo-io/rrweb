@@ -343,6 +343,19 @@ describe('form', () => {
     });
     expect(sel?.childNodes).toEqual([]); // shouldn't be stored in childNodes while in transit
   });
+
+  it('should not record the original value of a cleared field', () => {
+    const form = document.createElement('form');
+    form.innerHTML = `<input type="password" value="secret"><textarea>secret</textarea><input value="kept">`;
+    form.querySelector('input')!.value = '';
+    form.querySelector('textarea')!.value = '';
+
+    expect((serializeNode(form) as elementNode).childNodes).toMatchObject([
+      { attributes: { value: '' } },
+      { attributes: {}, childNodes: [] },
+      { attributes: { value: 'kept' } },
+    ]);
+  });
 });
 
 describe('jsdom snapshot', () => {

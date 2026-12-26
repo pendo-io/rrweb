@@ -347,6 +347,8 @@ function record<T = eventWithTime>(
     bypassOptions: {
       blockClass,
       blockSelector,
+      ignoreClass,
+      ignoreSelector,
       hideSelector,
       maskTextClass,
       maskTextSelector,
