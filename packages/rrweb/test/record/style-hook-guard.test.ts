@@ -896,8 +896,12 @@ describe('style hook guard', function (this: ISuite) {
   });
 
   it('does not start recording when stop is called from the load event', async () => {
-    const types = await ctx.page.evaluate(async () => {
+    const result = await ctx.page.evaluate(async () => {
       const w = window as unknown as IWindow;
+      const attachShadow = () =>
+        Object.getOwnPropertyDescriptor(Element.prototype, 'attachShadow')
+          ?.value as unknown;
+      const native = attachShadow();
       Object.defineProperty(document, 'readyState', {
         value: 'loading',
         configurable: true,
@@ -911,10 +915,45 @@ describe('style hook guard', function (this: ISuite) {
       });
       window.dispatchEvent(new Event('load'));
       document.body.appendChild(document.createElement('p'));
+      (document.querySelector('.a') as HTMLElement).click();
       await new Promise((resolve) => setTimeout(resolve, 50));
-      return seen;
+      return { seen, restored: attachShadow() === native };
     });
-    expect(types).toEqual([EventType.Load]);
+    expect(result).toEqual({ seen: [EventType.Load], restored: true });
+  });
+
+  it.each([
+    ['Meta', [EventType.Meta]],
+    ['FullSnapshot', [EventType.Meta, EventType.FullSnapshot]],
+  ])('emits nothing after stop is called from emit on %s', async (_, types) => {
+    const result = await ctx.page.evaluate(async (stopOn) => {
+      const w = window as unknown as IWindow;
+      const wait = () => new Promise((resolve) => setTimeout(resolve, 50));
+      const attachShadow = () =>
+        Object.getOwnPropertyDescriptor(Element.prototype, 'attachShadow')
+          ?.value as unknown;
+      const native = attachShadow();
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync('.a{color:blue}');
+      document.adoptedStyleSheets = [sheet];
+      const seen: number[] = [];
+      let armed = false;
+      const stop = w.rrweb.record({
+        emit: (e) => {
+          if (!armed) return;
+          seen.push(e.type);
+          if (e.type === stopOn) stop?.();
+        },
+      });
+      await wait();
+      armed = true;
+      w.rrweb.record.takeFullSnapshot();
+      document.body.appendChild(document.createElement('p'));
+      (document.querySelector('.a') as HTMLElement).click();
+      await wait();
+      return { seen, restored: attachShadow() === native };
+    }, types[types.length - 1]);
+    expect(result).toEqual({ seen: types, restored: true });
   });
 
   it('records an element pending in a shadow root exactly once', async () => {

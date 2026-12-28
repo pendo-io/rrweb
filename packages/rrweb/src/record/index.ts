@@ -411,6 +411,7 @@ function record<T = eventWithTime>(
       },
       isCheckout,
     );
+    if (stopped) return;
 
     // When we take a full snapshot, old tracked StyleSheets need to be removed.
     stylesheetManager.reset();
@@ -474,6 +475,7 @@ function record<T = eventWithTime>(
       },
       isCheckout,
     );
+    if (stopped) return;
     canvasManager.onFullSnapshot();
     mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
 
@@ -700,6 +702,7 @@ function record<T = eventWithTime>(
         }
       });
       iframeHandlersMap.forEach((h) => h());
+      shadowDomManager.reset();
       processedNodeManager.destroy();
       stopSrcdocDocuments();
       recording = false;
