@@ -11,6 +11,7 @@ import {
   getDefaultSN,
   Mirror as RRNodeMirror,
   RRDocument,
+  RRCanvasElement,
   RRMediaElement,
   RRElement,
   printRRDom,
@@ -475,6 +476,54 @@ describe('diff algorithm for rrdom', () => {
 
       diff(element, rrCanvas, replayer);
       expect(document.createElement).toHaveBeenCalledWith('img');
+      vi.restoreAllMocks();
+    });
+
+    it('creates the image of an added canvas in the document of the canvas', () => {
+      const iframe = document.createElement('iframe');
+      document.body.appendChild(iframe);
+      const iframeDocument = iframe.contentDocument!;
+      const parent = iframeDocument.createElement('div');
+      iframeDocument.body.appendChild(parent);
+      mirror.add(parent, Object.assign({}, elementSn, { id: 1 }));
+
+      const rrDocument = new RRDocument();
+      const rrParent = rrDocument.createElement('div');
+      rrDocument.mirror.add(rrParent, Object.assign({}, elementSn, { id: 1 }));
+      const rrCanvas = rrDocument.createElement('canvas') as RRCanvasElement;
+      rrDocument.mirror.add(
+        rrCanvas,
+        Object.assign({}, elementSn, { tagName: 'canvas', id: 2 }),
+      );
+      rrCanvas.rr_dataURL = 'data:image/png;base64,';
+      rrParent.appendChild(rrCanvas);
+
+      const hostSpy = vi.spyOn(document, 'createElement');
+      const iframeSpy = vi.spyOn(iframeDocument, 'createElement');
+
+      diff(parent, rrParent, replayer, rrDocument.mirror);
+      expect(hostSpy).not.toHaveBeenCalledWith('img');
+      expect(iframeSpy).toHaveBeenCalledWith('img');
+      vi.restoreAllMocks();
+    });
+
+    it('creates the image of a changed canvas in the document of the canvas', () => {
+      const iframe = document.createElement('iframe');
+      document.body.appendChild(iframe);
+      const iframeDocument = iframe.contentDocument!;
+      const element = iframeDocument.createElement('canvas');
+      const rrDocument = new RRDocument();
+      const rrCanvas = rrDocument.createElement('canvas');
+      const sn = Object.assign({}, elementSn, { tagName: 'canvas' });
+      rrDocument.mirror.add(rrCanvas, sn);
+      rrCanvas.attributes['rr_dataURL'] = 'data:image/png;base64,';
+
+      const hostSpy = vi.spyOn(document, 'createElement');
+      const iframeSpy = vi.spyOn(iframeDocument, 'createElement');
+
+      diff(element, rrCanvas, replayer);
+      expect(hostSpy).not.toHaveBeenCalledWith('img');
+      expect(iframeSpy).toHaveBeenCalledWith('img');
       vi.restoreAllMocks();
     });
 

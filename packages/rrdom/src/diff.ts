@@ -258,7 +258,7 @@ function diffAfterUpdatingChildren(
           const rrCanvasElement = newTree as RRCanvasElement;
           // This canvas element is created with initial data in an iframe element. https://github.com/rrweb-io/rrweb/pull/944
           if (rrCanvasElement.rr_dataURL !== null) {
-            const image = document.createElement('img');
+            const image = nodeDocument(oldElement).createElement('img');
             image.onload = () => {
               const ctx = (oldElement as HTMLCanvasElement).getContext('2d');
               if (ctx) {
@@ -344,7 +344,7 @@ function diffProps(
     if (sn?.isSVG && NAMESPACES[name])
       oldTree.setAttributeNS(NAMESPACES[name], name, newValue);
     else if (newTree.tagName === 'CANVAS' && name === 'rr_dataURL') {
-      const image = document.createElement('img');
+      const image = nodeDocument(oldTree).createElement('img');
       image.src = newValue;
       image.onload = () => {
         const ctx = (oldTree as HTMLCanvasElement).getContext('2d');
