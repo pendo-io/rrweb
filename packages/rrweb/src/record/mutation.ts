@@ -97,6 +97,7 @@ export default class MutationBuffer {
   private shadowDomManager: observerParam['shadowDomManager'];
   private canvasManager: observerParam['canvasManager'];
   private processedNodeManager: observerParam['processedNodeManager'];
+  private observer?: MutationObserver;
   private unattachedDoc: HTMLDocument;
 
   public init(options: MutationBufferParam) {
@@ -129,6 +130,22 @@ export default class MutationBuffer {
       // just a type trick, the runtime result is correct
       this[key] = options[key] as never;
     });
+  }
+
+  public setObserver(observer: MutationObserver) {
+    this.observer = observer;
+  }
+
+  public flushPending() {
+    try {
+      const records = this.observer?.takeRecords() || [];
+      if (records.length) this.processMutations(records);
+      if (this.frozen) this.unfreeze();
+    } catch (error) {
+      this.applyRemovesToMirror();
+      this.clear();
+      throw error;
+    }
   }
 
   public freeze() {
@@ -178,9 +195,7 @@ export default class MutationBuffer {
     const adds: addedNodeMutation[] = [];
     const addedIds = new Set<number>();
 
-    while (this.mapRemoves.length) {
-      this.mirror.removeNodeFromMap(this.mapRemoves.shift()!);
-    }
+    this.applyRemovesToMirror();
     forgetDetachedSrcdocDocuments();
 
     for (const n of this.movedSet) {
@@ -432,6 +447,18 @@ export default class MutationBuffer {
       return;
     }
 
+    this.clear();
+
+    this.mutationCb(payload);
+  };
+
+  private applyRemovesToMirror() {
+    while (this.mapRemoves.length) {
+      this.mirror.removeNodeFromMap(this.mapRemoves.shift()!);
+    }
+  }
+
+  private clear() {
     // reset
     this.texts = [];
     this.attributes = [];
@@ -442,9 +469,7 @@ export default class MutationBuffer {
     this.droppedSet = new Set<Node>();
     this.removesSubTreeCache = new Set<Node>();
     this.movedMap = {};
-
-    this.mutationCb(payload);
-  };
+  }
 
   public bufferBelongsToIframe = (iframeEl: HTMLIFrameElement) => {
     return this.doc === iframeEl.contentDocument;
