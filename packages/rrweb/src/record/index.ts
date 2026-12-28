@@ -3,6 +3,7 @@ import {
   slimDOMDefaults,
   type MaskInputOptions,
   createMirror,
+  nativeSetTimeout,
   stopSrcdocDocuments,
 } from 'rrweb-snapshot';
 import {
@@ -48,6 +49,7 @@ import {
   registerErrorHandler,
   unregisterErrorHandler,
 } from './error-handler';
+import { checkGuardedHooks, repairGuardedHooks } from './hook-guard';
 import dom from '@rrweb/utils';
 
 let wrappedEmit!: (e: eventWithoutTime, isCheckout?: boolean) => void;
@@ -368,10 +370,36 @@ function record<T = eventWithTime>(
     mirror,
   });
 
+  let stopped = false;
+  let flushing = false;
+  let checkoutRequested = false;
+  const flushPendingMutations = () => {
+    flushing = true;
+    mutationBuffers.forEach((buf) => {
+      if (stopped) return;
+      try {
+        callbackWrapper(() => buf.flushPending())();
+      } catch (error) {
+        nativeSetTimeout(() => {
+          throw error;
+        }, 0);
+      }
+    });
+    flushing = false;
+  };
+
   takeFullSnapshot = (isCheckout = false) => {
     if (!recordDOM) {
       return;
     }
+    if (flushing) {
+      checkoutRequested = checkoutRequested || isCheckout;
+      return;
+    }
+    checkoutRequested = isCheckout;
+    flushPendingMutations();
+    if (stopped) return;
+    isCheckout = checkoutRequested;
     wrappedEmit(
       {
         type: EventType.Meta,
@@ -383,6 +411,7 @@ function record<T = eventWithTime>(
       },
       isCheckout,
     );
+    if (stopped) return;
 
     // When we take a full snapshot, old tracked StyleSheets need to be removed.
     stylesheetManager.reset();
@@ -446,6 +475,7 @@ function record<T = eventWithTime>(
       },
       isCheckout,
     );
+    if (stopped) return;
     canvasManager.onFullSnapshot();
     mutationBuffers.forEach((buf) => buf.unlock()); // generate & emit any mutations that happened during snapshotting, as can now apply against the newly built mirror
 
@@ -620,6 +650,7 @@ function record<T = eventWithTime>(
 
     const init = () => {
       takeFullSnapshot();
+      if (stopped) return;
       handlers.push(observe(document));
       recording = true;
     };
@@ -650,6 +681,7 @@ function record<T = eventWithTime>(
       );
     }
     return () => {
+      stopped = true;
       handlers.forEach((handler) => {
         try {
           handler();
@@ -670,6 +702,7 @@ function record<T = eventWithTime>(
         }
       });
       iframeHandlersMap.forEach((h) => h());
+      shadowDomManager.reset();
       processedNodeManager.destroy();
       stopSrcdocDocuments();
       recording = false;
@@ -704,6 +737,10 @@ record.takeFullSnapshot = (isCheckout?: boolean) => {
   }
   takeFullSnapshot(isCheckout);
 };
+
+record.checkStyleHooks = (): boolean => checkGuardedHooks();
+
+record.repairStyleHooks = (): boolean => repairGuardedHooks();
 
 record.stopCanvas = () => {
   canvasManager?.stop();
