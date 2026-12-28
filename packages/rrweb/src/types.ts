@@ -162,6 +162,8 @@ export type MutationBufferParam = Pick<
   | 'mutationCb'
   | 'blockClass'
   | 'blockSelector'
+  | 'ignoreClass'
+  | 'ignoreSelector'
   | 'hideSelector'
   | 'maskTextClass'
   | 'maskTextSelector'

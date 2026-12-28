@@ -1679,7 +1679,7 @@ exports[`record integration tests > can record and replay textarea mutations cor
         {
           \\"id\\": 22,
           \\"attributes\\": {
-            \\"value\\": \\"ignore\\"
+            \\"value\\": \\"1ok3\\"
           }
         }
       ],
@@ -11286,13 +11286,13 @@ exports[`record integration tests > should not record input values if dynamicall
         {
           \\"id\\": 22,
           \\"attributes\\": {
-            \\"value\\": \\"**********************************************************************************************\\"
+            \\"value\\": \\"**********************************************\\"
           }
         },
         {
           \\"id\\": 21,
           \\"attributes\\": {
-            \\"value\\": \\"*************************************************************************************************\\"
+            \\"value\\": \\"*************************************************\\"
           }
         }
       ],
@@ -11309,7 +11309,7 @@ exports[`record integration tests > should not record input values if dynamicall
         {
           \\"id\\": 21,
           \\"attributes\\": {
-            \\"value\\": \\"****************************************************************\\"
+            \\"value\\": \\"*************************************************\\"
           }
         }
       ],

@@ -16,6 +16,7 @@ import {
   getWindowHeight,
   getWindowWidth,
   isBlocked,
+  isInputIgnored,
   legacy_isTouchEvent,
   StyleSheetMirror,
   nowTimestamp,
@@ -432,10 +433,7 @@ function initInputObserver({
       return;
     }
 
-    if (
-      target.classList.contains(ignoreClass) ||
-      (ignoreSelector && target.matches(ignoreSelector))
-    ) {
+    if (isInputIgnored(target, ignoreClass, ignoreSelector)) {
       return;
     }
     let text = (target as HTMLInputElement).value;

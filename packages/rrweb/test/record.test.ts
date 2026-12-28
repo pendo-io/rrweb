@@ -267,6 +267,76 @@ describe('record', function (this: ISuite) {
     expect(selectionData[0].ranges[0].endOffset).toEqual(2);
   });
 
+  it('records the live value of a cleared field when its default changes', async () => {
+    await ctx.page.evaluate(() => {
+      document.body.innerHTML = `
+        <input id="text" value="secret">
+        <input id="password" type="password" value="secret">
+        <textarea id="textarea">secret</textarea>
+        <textarea id="textarea-attribute">secret</textarea>
+      `;
+      const fields = Array.from(
+        document.querySelectorAll<HTMLInputElement>('input, textarea'),
+      );
+      fields.forEach((field) => (field.value = ''));
+      const { record } = (window as unknown as IWindow).rrweb;
+      record({
+        emit: (window as unknown as IWindow).emit,
+      });
+      const [text, password, textarea, textareaAttribute] = fields;
+      text.setAttribute('value', 'new secret');
+      password.setAttribute('value', 'new secret');
+      textarea.textContent = 'new secret';
+      textareaAttribute.setAttribute('value', 'new secret');
+    });
+    await waitForRAF(ctx.page);
+
+    const values = ctx.events.flatMap((event) =>
+      event.type === EventType.IncrementalSnapshot &&
+      event.data.source === IncrementalSource.Mutation
+        ? event.data.attributes.map((mutation) => mutation.attributes.value)
+        : [],
+    );
+    expect(values).toEqual(['', '', '', '']);
+    expect(JSON.stringify(ctx.events)).not.toContain('secret');
+  });
+
+  it('does not record typed text of ignored fields when their default changes', async () => {
+    await ctx.page.evaluate(() => {
+      document.body.innerHTML = `
+        <input class="rr-ignore" value="">
+        <input data-ignore value="">
+        <textarea class="rr-ignore"></textarea>
+        <textarea data-ignore></textarea>
+        <div></div>
+      `;
+      const shadowRoot = document
+        .querySelector('div')!
+        .attachShadow({ mode: 'open' });
+      shadowRoot.innerHTML = '<input class="rr-ignore" value="">';
+      const fields = [
+        ...Array.from(
+          document.querySelectorAll<HTMLInputElement>('input, textarea'),
+        ),
+        shadowRoot.querySelector('input')!,
+      ];
+      fields.forEach((field) => (field.value = ''));
+      const { record } = (window as unknown as IWindow).rrweb;
+      record({
+        emit: (window as unknown as IWindow).emit,
+        ignoreSelector: '[data-ignore]',
+      });
+      fields.forEach((field) => {
+        field.value = 'typed secret';
+        if (field.tagName === 'TEXTAREA') field.textContent = 'new default';
+        field.setAttribute('value', 'new default');
+      });
+    });
+    await waitForRAF(ctx.page);
+
+    expect(JSON.stringify(ctx.events)).not.toContain('typed secret');
+  });
+
   it('can add custom event', async () => {
     await ctx.page.evaluate(() => {
       const { record, addCustomEvent } = (window as unknown as IWindow).rrweb;

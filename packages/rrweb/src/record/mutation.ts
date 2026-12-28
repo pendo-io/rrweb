@@ -24,6 +24,7 @@ import type {
 } from '@rrweb/types';
 import {
   isBlocked,
+  isInputIgnored,
   isAncestorRemoved,
   isIgnored,
   isSerialized,
@@ -78,6 +79,8 @@ export default class MutationBuffer {
   private mutationCb: observerParam['mutationCb'];
   private blockClass: observerParam['blockClass'];
   private blockSelector: observerParam['blockSelector'];
+  private ignoreClass: observerParam['ignoreClass'];
+  private ignoreSelector: observerParam['ignoreSelector'];
   private hideSelector: observerParam['hideSelector'];
   private maskTextClass: observerParam['maskTextClass'];
   private maskTextSelector: observerParam['maskTextSelector'];
@@ -106,6 +109,8 @@ export default class MutationBuffer {
         'mutationCb',
         'blockClass',
         'blockSelector',
+        'ignoreClass',
+        'ignoreSelector',
         'hideSelector',
         'maskTextClass',
         'maskTextSelector',
@@ -476,6 +481,8 @@ export default class MutationBuffer {
   };
 
   private genTextAreaValueMutation = (textarea: HTMLTextAreaElement) => {
+    // the live value can hold typed text, which must not be recorded for ignored fields
+    if (isInputIgnored(textarea, this.ignoreClass, this.ignoreSelector)) return;
     let item = this.attributeMap.get(textarea);
     if (!item) {
       item = {
@@ -487,10 +494,8 @@ export default class MutationBuffer {
       this.attributes.push(item);
       this.attributeMap.set(textarea, item);
     }
-    const value = Array.from(
-      dom.childNodes(textarea),
-      (cn) => dom.textContent(cn) || '',
-    ).join('');
+    // the live value, as the child text is only the default once the field is edited
+    const value = textarea.value;
     const needsMask = needMaskingText(
       textarea,
       this.maskTextClass,
@@ -553,6 +558,20 @@ export default class MutationBuffer {
             this.maskTextSelector,
             true,
           );
+
+          // record what the field shows, not its default. For radio and checkbox
+          // the attribute is the value; for file it would add the chosen filename
+          if (
+            (tagNameLower === 'input' &&
+              !['radio', 'checkbox', 'file'].includes(type || '')) ||
+            tagNameLower === 'textarea'
+          ) {
+            // the live value can hold typed text, which must not be recorded for ignored fields
+            if (isInputIgnored(target, this.ignoreClass, this.ignoreSelector)) {
+              return;
+            }
+            value = (target as HTMLInputElement | HTMLTextAreaElement).value;
+          }
 
           value = maskInputValue({
             element: target,
